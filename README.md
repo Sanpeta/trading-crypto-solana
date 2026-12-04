@@ -7,6 +7,7 @@
 Detect new pools in real time → run on-chain risk checks → execute through Jupiter Ultra → manage exits with TP / SL / trailing stop.
 
 [![CI](https://github.com/Sanpeta/trading-crypto-solana/actions/workflows/ci.yml/badge.svg)](https://github.com/Sanpeta/trading-crypto-solana/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Sanpeta/trading-crypto-solana?sort=semver)](https://github.com/Sanpeta/trading-crypto-solana/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-2021%2F2024-orange?logo=rust)
 ![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go)
@@ -271,19 +272,25 @@ cd trading-crypto-solana
 ### 2. Create your env files from the templates
 
 ```bash
-cp .env.example .env
-for s in solana-scanner risk-guard solana-executor position-manager dashboard; do cp $s/.env.example $s/.env; done
+make setup
 ```
+
+(Without `make`: `cp .env.example .env` and `cp <service>/.env.example <service>/.env` for each service.)
 
 Fill in your RPC URLs and Jupiter API key. Everything else has sane defaults, and the executor starts in
 **`DRY_RUN=true`**, so no wallet is needed yet. These files are git-ignored — **never commit them**.
 
 ### 3. Run
 
+Prebuilt multi-arch images (amd64 / arm64) are published to GHCR on every release, so nothing needs to compile:
+
 ```bash
-docker compose up -d --build
-docker compose logs -f
+make pull up      # docker compose pull && docker compose up -d
+make logs
 ```
+
+Prefer building from source? `docker compose up -d --build`. To pin a release: `TAG=0.1.0 docker compose up -d`.
+`make up-dry` forces the executor into paper trading whatever its `.env` says. Run `make` to list every command.
 
 ### 4. Watch what is happening
 
@@ -441,6 +448,19 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `CHECK_INTERVAL_SECONDS` | | `2` | Mark-to-market interval |
 </details>
 
+## 🛠 Make targets
+
+| Command | What it does |
+|---|---|
+| `make setup` | Create every `.env` from its template (never overwrites) |
+| `make pull up` | Pull prebuilt images and start everything |
+| `make up-dry` | Start with the executor forced into `DRY_RUN` |
+| `make logs` / `make ps` / `make down` | Follow logs / status / stop |
+| `make dashboard` | Open the dashboard |
+| `make demo` / `make demo-clean` | Sample events + demo positions for the dashboard |
+| `make watch-decisions` / `make watch-trades` / `make positions` | Inspect Redis |
+| `make lint` / `make test` | `go vet` + `cargo clippy` / `go test` + `cargo test` |
+
 ## 🖥 Running without Docker
 
 ```bash
@@ -500,7 +520,10 @@ Want one of these? Open an issue and say you are on it 🙌
 
 ```
 .
-├── docker-compose.yml          # Redis + 4 services
+├── docker-compose.yml          # Redis + 5 services (prebuilt images or --build)
+├── docker-compose.dry-run.yml  # overlay forcing DRY_RUN
+├── Makefile                    # make setup / pull / up / logs / test …
+├── CHANGELOG.md
 ├── .env.example                # compose-level vars (REDIS_PASSWORD)
 ├── solana-scanner/             # 🦀 Raydium V4 pool listener
 │   ├── src/main.rs

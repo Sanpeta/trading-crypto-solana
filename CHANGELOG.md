@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to this project are documented here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+and the project uses [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-04
+
+First public release.
+
+### Added
+- **Pipeline**: `solana-scanner` (Raydium V4 pool listener, Rust), `risk-guard`
+  (on-chain risk scoring + Jupiter Ultra quote, Rust), `solana-executor`
+  (Jupiter Ultra order/sign/execute, Go) and `position-manager`
+  (TP / SL / trailing / max-hold, Go), wired through Redis.
+- **Paper trading**: `DRY_RUN=true` simulates fills from real quotes and never signs
+  or sends a transaction; it is the default in the `.env.example` templates (#26).
+- **Live dashboard**: read-only web UI on `127.0.0.1:8080` with open positions
+  (live PnL), risk decisions and trades over SSE, plus `scripts/demo-events.sh`.
+- **`trade_errors` channel**: failed or aborted trades (order, price impact,
+  sign, execute) are published there.
+- Prebuilt multi-arch (amd64 / arm64) images on GHCR, published on every tag.
+- `Makefile`, `docker-compose.dry-run.yml`, CI (Go, Rust, gitleaks, compose),
+  dependabot, issue / PR templates, EN + pt-BR docs.
+
+### Fixed
+- A swap that failed on-chain was recorded as a fill and opened a phantom
+  position (#22).
+- The AMM pool vault was counted in the top-10 holder concentration, so the
+  risk-guard rejected almost every new token (#25). The excluded share is
+  reported as `metrics.pool_pct`.
+- Jupiter Ultra `priceImpact` is a percentage, but it was compared with
+  fractional limits, so `MAX_PRICE_IMPACT_PCT=0.25` meant 0.25% and most trades
+  were aborted. Both services now read `priceImpactPct` (#44).
+- The risk-guard kept failing its liquidity check when the taker wallet had
+  insufficient funds; it now uses the quote Ultra still returns (#44).
+
+[Unreleased]: https://github.com/Sanpeta/trading-crypto-solana/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Sanpeta/trading-crypto-solana/releases/tag/v0.1.0

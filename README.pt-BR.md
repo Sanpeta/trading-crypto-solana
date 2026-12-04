@@ -130,14 +130,16 @@ o executor começa em `DRY_RUN=true`.
 git clone https://github.com/Sanpeta/trading-crypto-solana.git
 cd trading-crypto-solana
 
-# cria os .env a partir dos templates (eles são ignorados pelo git — nunca commite)
-cp .env.example .env
-for s in solana-scanner risk-guard solana-executor position-manager dashboard; do cp $s/.env.example $s/.env; done
+# cria os .env a partir dos templates (ignorados pelo git — nunca commite)
+make setup
 # preencha as URLs do RPC e a API key da Jupiter em cada */.env
 
-docker compose up -d --build
-docker compose logs -f
+# imagens prontas (amd64/arm64) do GHCR: não compila nada
+make pull up
+make logs
 ```
+
+Para compilar do código: `docker compose up -d --build`. `make up-dry` força o executor em DRY_RUN, e `make` lista todos os comandos.
 
 Acompanhe pelo dashboard em **http://localhost:8080** (para ver sem mainnet:
 `docker compose up -d redis dashboard && scripts/demo-events.sh --seed-positions`). Ou direto no Redis:

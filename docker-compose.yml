@@ -1,3 +1,6 @@
+# Prebuilt images (fast):   docker compose pull && docker compose up -d
+# Build from source:        docker compose up -d --build
+# Pin a release:            TAG=0.1.0 docker compose up -d
 services:
   redis:
     image: redis:7-alpine
@@ -21,6 +24,7 @@ services:
     restart: unless-stopped
 
   scanner:
+    image: ghcr.io/sanpeta/trading-crypto-solana-solana-scanner:${TAG:-latest}
     build:
       context: .
       dockerfile: solana-scanner/Dockerfile
@@ -38,6 +42,7 @@ services:
     restart: unless-stopped
 
   risk_guard:
+    image: ghcr.io/sanpeta/trading-crypto-solana-risk-guard:${TAG:-latest}
     build:
       context: .
       dockerfile: risk-guard/Dockerfile
@@ -57,6 +62,7 @@ services:
     restart: unless-stopped
 
   executor:
+    image: ghcr.io/sanpeta/trading-crypto-solana-solana-executor:${TAG:-latest}
     build:
       context: .
       dockerfile: solana-executor/Dockerfile
@@ -78,6 +84,7 @@ services:
     restart: unless-stopped
 
   position_manager:
+    image: ghcr.io/sanpeta/trading-crypto-solana-position-manager:${TAG:-latest}
     build:
       context: .
       dockerfile: position-manager/Dockerfile
@@ -94,6 +101,7 @@ services:
     restart: unless-stopped
 
   dashboard:
+    image: ghcr.io/sanpeta/trading-crypto-solana-dashboard:${TAG:-latest}
     build:
       context: .
       dockerfile: dashboard/Dockerfile
