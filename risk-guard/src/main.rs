@@ -214,8 +214,12 @@ fn load_settings() -> Result<Settings> {
 #[derive(Debug, Deserialize)]
 struct UltraOrderResp {
     // fields we care about
+    // NOTE: `priceImpact` is a PERCENTAGE (0.35 = 0.35%);
+    // `priceImpactPct` is the same value as a fraction, in a string.
     #[serde(default)]
     priceImpact: Option<f64>,
+    #[serde(default)]
+    priceImpactPct: Option<String>,
     #[serde(default)]
     slippageBps: Option<i32>,
 
@@ -454,8 +458,7 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
     } else {
         match ultra_order(http, s, mint_str).await {
             Ok(u) => {
-                if let Some(pi_raw) = u.priceImpact {
-                    let pi = pi_raw.abs();
+                if let Some(pi) = impact_fraction(&u) {
                     metrics.ultra_price_impact = Some(pi);
                     if pi > s.max_price_impact {
                         reasons.push(format!("priceImpact alto: {:.2}% > {:.2}%", pi * 100.0, s.max_price_impact * 100.0));
@@ -743,6 +746,16 @@ async fn lp_locked_pct_incinerator(rpc: &RpcClient, lp_mint_str: &str) -> Result
 
 // --------------------- Ultra /order ---------------------
 
+/// Absolute price impact as a fraction (0.0035 = 0.35%). Prefers
+/// `priceImpactPct` (fraction) and falls back to `priceImpact` (percent).
+fn impact_fraction(u: &UltraOrderResp) -> Option<f64> {
+    u.priceImpactPct
+        .as_deref()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .or_else(|| u.priceImpact.map(|p| p / 100.0))
+        .map(f64::abs)
+}
+
 async fn ultra_order(http: &reqwest::Client, s: &Settings, output_mint: &str) -> Result<UltraOrderResp> {
     let mut url = format!(
         "{}/ultra/v1/order?inputMint={}&outputMint={}&amount={}",
@@ -814,6 +827,17 @@ mod tests {
     #[test]
     fn zero_supply_is_safe() {
         assert_eq!(holder_concentration(&[(pk(1), 5)], &HashSet::new(), 0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn price_impact_is_a_fraction() {
+        let mut u: UltraOrderResp =
+            serde_json::from_str(r#"{"priceImpact":-0.3535,"priceImpactPct":"-0.003535"}"#).unwrap();
+        assert!((impact_fraction(&u).unwrap() - 0.003535).abs() < 1e-12);
+        u.priceImpactPct = None; // fallback: percent -> fraction
+        assert!((impact_fraction(&u).unwrap() - 0.003535).abs() < 1e-12);
+        u.priceImpact = None;
+        assert_eq!(impact_fraction(&u), None);
     }
 
     #[test]

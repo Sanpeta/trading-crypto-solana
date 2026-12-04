@@ -334,7 +334,9 @@ func (uc *UltraClient) do(req *http.Request, out any) error {
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-// order response tem inUsdValue/outUsdValue/priceImpact etc :contentReference[oaicite:3]{index=3}
+// UltraOrderResp is the subset of the Ultra /order response we use.
+// NOTE: `priceImpact` is a PERCENTAGE (0.35 = 0.35%); `priceImpactPct` is the
+// same value as a FRACTION in a string ("0.0035"). Use ImpactFraction().
 type UltraOrderResp struct {
 	Mode        string `json:"mode"`
 	InputMint   string `json:"inputMint"`
@@ -539,17 +541,11 @@ func executeUltraTrade(rpcClient *rpc.Client, wallet *solana.Wallet, cfg Config,
 		return
 	}
 
-	rawPI := order.PriceImpact
-	pi := rawPI
-	if pi < 0 {
-		pi = math.Abs(pi)
-		log.Printf("⚠️ priceImpact veio negativo (raw=%.6f). Usando abs=%.6f.", rawPI, pi)
-	}
-
+	pi := order.ImpactFraction()
 	if pi > cfg.MaxPriceImpact {
-		log.Printf("🛑 Abortando: priceImpact=%.6f > max=%.6f", pi, cfg.MaxPriceImpact)
+		log.Printf("🛑 Abortando: priceImpact=%.2f%% > max=%.2f%%", pi*100, cfg.MaxPriceImpact*100)
 		bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "price_impact",
-			Error: fmt.Sprintf("priceImpact %.6f > max %.6f", pi, cfg.MaxPriceImpact)})
+			Error: fmt.Sprintf("price impact %.2f%% > max %.2f%%", pi*100, cfg.MaxPriceImpact*100)})
 		return
 	}
 
@@ -675,4 +671,14 @@ func envBool(key string, def bool) bool {
 	default:
 		return def
 	}
+}
+
+// ImpactFraction returns the absolute price impact as a fraction (0.0035 = 0.35%).
+// It prefers `priceImpactPct` (a fraction) and falls back to `priceImpact`,
+// which Ultra expresses in percent.
+func (o UltraOrderResp) ImpactFraction() float64 {
+	if v, err := strconv.ParseFloat(strings.TrimSpace(o.PriceImpactPct), 64); err == nil {
+		return math.Abs(v)
+	}
+	return math.Abs(o.PriceImpact) / 100
 }
