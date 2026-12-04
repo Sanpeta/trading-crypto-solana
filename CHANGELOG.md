@@ -31,6 +31,11 @@ First public release.
 - The AMM pool vault was counted in the top-10 holder concentration, so the
   risk-guard rejected almost every new token (#25). The excluded share is
   reported as `metrics.pool_pct`.
+- Jupiter Ultra `priceImpact` is a percentage, but it was compared with
+  fractional limits, so `MAX_PRICE_IMPACT_PCT=0.25` meant 0.25% and most trades
+  were aborted. Both services now read `priceImpactPct` (#44).
+- The risk-guard kept failing its liquidity check when the taker wallet had
+  insufficient funds; it now uses the quote Ultra still returns (#44).
 
 [Unreleased]: https://github.com/Sanpeta/trading-crypto-solana/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/Sanpeta/trading-crypto-solana/releases/tag/v0.1.0
