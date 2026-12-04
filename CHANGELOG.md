@@ -17,6 +17,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - `MAX_SIGNAL_AGE_SECONDS` (executor, default 30): stale trade signals are
   never executed after downtime; they go to `trade_errors` with `stage: "stale"`.
 
+### Fixed
+- position-manager no longer sends a SELL on every tick while waiting for the
+  fill: one SELL per `SELL_RETRY_SECONDS` (default 30), with the pending state
+  persisted across restarts (#23).
+
 ### Security
 - API keys are scrubbed from risk-guard and scanner error logs (RPC client
   errors used to print the full RPC URL, including the key).

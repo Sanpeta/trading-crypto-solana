@@ -194,7 +194,6 @@ Vulnerabilidades: veja [SECURITY.md](SECURITY.md).
 ## 🚧 Limitações conhecidas
 
 - O scanner só observa **Raydium AMM V4 `initialize2`**; Pump.fun/PumpSwap, Raydium CPMM/LaunchLab e Meteora ainda não.
-- O `position-manager` republica o SELL a cada tick até chegar o fill.
 - O executor confia no status do `/execute` do Ultra; não reconfere a transação pelo próprio RPC.
 - `REDIS_PASSWORD` ainda não está ligado nos serviços Rust (use `redis://:senha@host:porta`).
 - Ainda não há testes automatizados.
