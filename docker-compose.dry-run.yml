@@ -1,0 +1,8 @@
+# Overlay that forces the executor into paper trading, whatever
+# solana-executor/.env says:
+#   docker compose -f docker-compose.yml -f docker-compose.dry-run.yml up -d
+# (or `make up-dry`)
+services:
+  executor:
+    environment:
+      DRY_RUN: "true"

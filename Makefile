@@ -1,0 +1,66 @@
+# trading-crypto-solana — common tasks. Run `make` to list them.
+SERVICES   := solana-scanner risk-guard solana-executor position-manager dashboard
+GO_SVCS    := solana-executor position-manager dashboard
+RUST_SVCS  := risk-guard solana-scanner
+REDIS_CLI  := docker exec -it solana-redis redis-cli
+PORT       := $(or $(DASHBOARD_PORT),8080)
+
+.DEFAULT_GOAL := help
+.PHONY: help setup pull up up-dry build down logs ps dashboard demo demo-clean watch-decisions watch-trades positions lint test
+
+help: ## List available targets
+	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
+
+setup: ## Create every .env from its .env.example (never overwrites)
+	@test -f .env || cp .env.example .env
+	@for s in $(SERVICES); do test -f $$s/.env || { cp $$s/.env.example $$s/.env; echo "created $$s/.env"; }; done
+	@echo "→ fill in your RPC URLs and Jupiter API key, then: make pull up"
+
+pull: ## Pull the prebuilt images from GHCR
+	docker compose pull
+
+up: ## Start everything (uses local/pulled images, builds if missing)
+	docker compose up -d
+	@echo "→ dashboard: http://localhost:$(PORT)"
+
+up-dry: ## Start with the executor forced into DRY_RUN (whatever solana-executor/.env says)
+	docker compose -f docker-compose.yml -f docker-compose.dry-run.yml up -d
+	@echo "→ DRY_RUN forced · dashboard: http://localhost:$(PORT)"
+
+build: ## Build all images from source
+	docker compose build
+
+down: ## Stop everything (keeps Redis data)
+	docker compose down
+
+logs: ## Follow the logs of every service
+	docker compose logs -f --tail=100
+
+ps: ## Show service status
+	docker compose ps
+
+dashboard: ## Open the dashboard in the browser
+	@open http://localhost:$(PORT) 2>/dev/null || xdg-open http://localhost:$(PORT)
+
+demo: ## Publish sample events + demo positions (run with only redis + dashboard up)
+	scripts/demo-events.sh --seed-positions
+
+demo-clean: ## Remove the demo positions
+	scripts/demo-events.sh --clean
+
+watch-decisions: ## Stream every risk decision
+	$(REDIS_CLI) SUBSCRIBE trade_decisions
+
+watch-trades: ## Stream fills and failed trades
+	$(REDIS_CLI) SUBSCRIBE trade_fills trade_errors
+
+positions: ## List open positions
+	$(REDIS_CLI) SMEMBERS positions
+
+lint: ## go vet + cargo clippy
+	@for s in $(GO_SVCS); do (cd $$s && go vet ./...) || exit 1; done
+	@for s in $(RUST_SVCS); do (cd $$s && cargo clippy --locked) || exit 1; done
+
+test: ## go test + cargo test
+	@for s in $(GO_SVCS); do (cd $$s && go test ./...) || exit 1; done
+	@for s in $(RUST_SVCS); do (cd $$s && cargo test --locked) || exit 1; done
