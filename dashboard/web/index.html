@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>trading-crypto-solana · live</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>">
+<style>
+  :root {
+    --bg: #0b0d12; --panel: #12151c; --panel-2: #171b24; --line: #232836;
+    --text: #e6e8ee; --muted: #8a91a3; --faint: #5b6273;
+    --green: #2fd48a; --green-bg: rgba(47,212,138,.12);
+    --red: #ff5f6d; --red-bg: rgba(255,95,109,.12);
+    --amber: #f5b84a; --amber-bg: rgba(245,184,74,.12);
+    --violet: #a78bfa; --violet-bg: rgba(167,139,250,.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; }
+  a { color: inherit; text-decoration: none; border-bottom: 1px dotted var(--faint); }
+  a:hover { color: #fff; border-bottom-color: var(--muted); }
+  header { display: flex; align-items: center; gap: 16px; padding: 18px 24px;
+    border-bottom: 1px solid var(--line); position: sticky; top: 0; background: rgba(11,13,18,.92);
+    backdrop-filter: blur(8px); z-index: 2; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  header h1 span { color: var(--muted); font-weight: 400; }
+  .conn { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; margin-left: auto; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+  .dot.on { background: var(--green); box-shadow: 0 0 0 3px var(--green-bg); }
+  .dot.off { background: var(--red); }
+  main { padding: 20px 24px 40px; max-width: 1400px; margin: 0 auto; }
+  .stats { display: grid; grid-template-columns: repeat(5, minmax(0,1fr)); gap: 12px; margin-bottom: 20px; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .stat .k { color: var(--muted); font-size: 12px; }
+  .stat .v { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
+  section > h2 { margin: 0; padding: 12px 16px; font-size: 13px; font-weight: 600; color: var(--muted);
+    text-transform: uppercase; letter-spacing: .6px; border-bottom: 1px solid var(--line);
+    display: flex; justify-content: space-between; }
+  section.full { grid-column: 1 / -1; }
+  .feed { max-height: 62vh; overflow: auto; }
+  .empty { padding: 28px 16px; color: var(--faint); text-align: center; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 10px 16px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  tr:last-child td { border-bottom: 0; }
+  .mint { font-family: var(--mono); font-size: 12.5px; }
+  .item { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .item:last-child { border-bottom: 0; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .time { color: var(--faint); font-size: 12px; margin-left: auto; font-variant-numeric: tabular-nums; }
+  .badge { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px; letter-spacing: .3px; }
+  .b-pass, .b-buy { color: var(--green); background: var(--green-bg); }
+  .b-reject, .b-error { color: var(--red); background: var(--red-bg); }
+  .b-sell { color: var(--amber); background: var(--amber-bg); }
+  .b-dry { color: var(--violet); background: var(--violet-bg); }
+  .score { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .reasons { margin: 6px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
+  .sub { color: var(--muted); font-size: 12.5px; margin-top: 4px; }
+  details { margin-top: 6px; }
+  summary { cursor: pointer; color: var(--faint); font-size: 12px; }
+  pre { margin: 6px 0 0; padding: 10px; background: var(--panel-2); border-radius: 8px; overflow: auto;
+    font: 12px/1.5 var(--mono); color: #c9cede; }
+  .pos { color: var(--green); } .neg { color: var(--red); }
+  footer { color: var(--faint); font-size: 12px; text-align: center; padding: 8px 24px 24px; }
+  @media (max-width: 900px) {
+    .grid { grid-template-columns: 1fr; }
+    .stats { grid-template-columns: repeat(2, minmax(0,1fr)); }
+    header, main { padding-left: 14px; padding-right: 14px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>⚡ trading-crypto-solana <span>· live pipeline</span></h1>
+  <span class="conn"><span class="dot" id="dot"></span><span id="connText">connecting…</span></span>
+</header>
+
+<main>
+  <div class="stats">
+    <div class="stat"><div class="k">Open positions</div><div class="v" id="sPos">0</div></div>
+    <div class="stat"><div class="k">Approved</div><div class="v" id="sPass">0</div></div>
+    <div class="stat"><div class="k">Rejected</div><div class="v" id="sReject">0</div></div>
+    <div class="stat"><div class="k">Fills</div><div class="v" id="sFills">0</div></div>
+    <div class="stat"><div class="k">Errors</div><div class="v" id="sErrors">0</div></div>
+  </div>
+
+  <div class="grid">
+    <section class="full">
+      <h2>Open positions <span id="posUpdated"></span></h2>
+      <div id="positions"><div class="empty">No open positions</div></div>
+    </section>
+    <section>
+      <h2>Risk decisions</h2>
+      <div class="feed" id="decisions"><div class="empty">Waiting for the risk-guard…</div></div>
+    </section>
+    <section>
+      <h2>Trades &amp; errors</h2>
+      <div class="feed" id="trades"><div class="empty">No trades yet</div></div>
+    </section>
+  </div>
+</main>
+<footer>Read-only view · nothing on this page can place a trade</footer>
+
+<script>
+const MAX_ITEMS = 100;
+const counts = { pass: 0, reject: 0, fills: 0, errors: 0 };
+const $ = (id) => document.getElementById(id);
+
+function el(tag, attrs = {}, ...children) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') n.className = v; else if (k === 'text') n.textContent = v; else n.setAttribute(k, v);
+  }
+  for (const c of children) if (c != null) n.append(c);
+  return n;
+}
+const short = (s, a = 4, b = 4) => !s ? '' : s.length <= a + b + 1 ? s : `${s.slice(0, a)}…${s.slice(-b)}`;
+const pct = (x) => x == null ? '—' : `${x >= 0 ? '+' : ''}${(x * 100).toFixed(2)}%`;
+const usd = (x) => x == null ? '—' : `$${Number(x).toFixed(x < 1 ? 4 : 2)}`;
+const hhmmss = (ms) => new Date(ms).toLocaleTimeString([], { hour12: false });
+const age = (sec) => { const s = Math.max(0, Math.floor(Date.now() / 1000 - sec));
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`; };
+const tokenLink = (mint) => el('a', { href: `https://solscan.io/token/${mint}`, target: '_blank', rel: 'noopener', class: 'mint', title: mint, text: short(mint, 6, 6) });
+const txLink = (sig) => !sig || sig.startsWith('DRYRUN') ? el('span', { class: 'mint', text: short(sig, 10, 4) })
+  : el('a', { href: `https://solscan.io/tx/${sig}`, target: '_blank', rel: 'noopener', class: 'mint', text: short(sig, 6, 6) });
+const badge = (cls, text) => el('span', { class: `badge ${cls}`, text });
+
+function prepend(feedId, node) {
+  const feed = $(feedId);
+  feed.querySelector('.empty')?.remove();
+  feed.prepend(node);
+  while (feed.children.length > MAX_ITEMS) feed.lastChild.remove();
+}
+function renderStats() {
+  $('sPass').textContent = counts.pass; $('sReject').textContent = counts.reject;
+  $('sFills').textContent = counts.fills; $('sErrors').textContent = counts.errors;
+}
+
+function onDecision(d, ts) {
+  if (typeof d !== 'object' || !d) return;
+  d.pass ? counts.pass++ : counts.reject++;
+  const head = el('div', { class: 'row' },
+    badge(d.pass ? 'b-pass' : 'b-reject', d.pass ? 'PASS' : 'REJECT'),
+    tokenLink(d.mint),
+    el('span', { class: 'score', text: `score ${d.score}` }),
+    el('a', { href: `https://birdeye.so/token/${d.mint}?chain=solana`, target: '_blank', rel: 'noopener', class: 'score', text: 'chart' }),
+    el('span', { class: 'time', text: hhmmss(ts) }));
+  const m = d.metrics || {};
+  const facts = [
+    m.top10_pct != null && `top10 ${pct(m.top10_pct).replace('+', '')}`,
+    m.pool_pct != null && `pool ${pct(m.pool_pct).replace('+', '')}`,
+    m.ultra_price_impact != null && `impact ${pct(m.ultra_price_impact).replace('+', '')}`,
+    m.lp_locked_pct != null && `LP burned ${pct(m.lp_locked_pct).replace('+', '')}`,
+  ].filter(Boolean).join(' · ');
+  const reasons = (d.reasons || []).length ? el('ul', { class: 'reasons' }, ...d.reasons.map(r => el('li', { text: r }))) : null;
+  const details = el('details', {}, el('summary', { text: 'metrics' }), el('pre', { text: JSON.stringify(m, null, 2) }));
+  prepend('decisions', el('div', { class: 'item' }, head, facts ? el('div', { class: 'sub', text: facts }) : null, reasons, details));
+}
+
+function onFill(f, ts) {
+  counts.fills++;
+  const isBuy = (f.action || '').toUpperCase() === 'BUY';
+  const head = el('div', { class: 'row' },
+    badge(isBuy ? 'b-buy' : 'b-sell', (f.action || '?').toUpperCase()),
+    f.dryRun ? badge('b-dry', 'DRY') : null,
+    tokenLink(f.mint), el('span', { class: 'time', text: hhmmss(ts) }));
+  const sub = el('div', { class: 'sub' },
+    `in ${f.inAmount} (${usd(f.inUsdValue)}) → out ${f.outAmount} (${usd(f.outUsdValue)}) · `, txLink(f.signature));
+  prepend('trades', el('div', { class: 'item' }, head, sub));
+}
+
+function onError(e, ts) {
+  counts.errors++;
+  const head = el('div', { class: 'row' },
+    badge('b-error', 'ERROR'), el('span', { class: 'score', text: `${(e.action || '').toUpperCase()} · ${e.stage}` }),
+    tokenLink(e.mint), el('span', { class: 'time', text: hhmmss(ts) }));
+  const sub = el('div', { class: 'sub' }, e.error || e.status || 'unknown error', e.signature ? ' · ' : '', e.signature ? txLink(e.signature) : null);
+  prepend('trades', el('div', { class: 'item' }, head, sub));
+}
+
+function onPositions(ps) {
+  $('sPos').textContent = ps.length;
+  $('posUpdated').textContent = `updated ${hhmmss(Date.now())}`;
+  const box = $('positions');
+  if (!ps.length) { box.replaceChildren(el('div', { class: 'empty', text: 'No open positions' })); return; }
+  const rows = ps.map(p => {
+    const pnl = p.lastPnlPct;
+    return el('tr', {},
+      el('td', {}, tokenLink(p.mint), ' ', p.dryRun ? badge('b-dry', 'DRY') : null),
+      el('td', { text: age(p.entryTs) }),
+      el('td', { text: usd(p.entryUsd) }),
+      el('td', { text: usd(p.lastUsd) }),
+      el('td', { class: pnl == null ? '' : pnl >= 0 ? 'pos' : 'neg', text: pct(pnl) }),
+      el('td', { text: pct(p.peakPnlPct) }));
+  });
+  const head = el('tr', {}, ...['Token', 'Age', 'Entry', 'Now', 'PnL', 'Peak'].map(h => el('th', { text: h })));
+  box.replaceChildren(el('table', {}, el('thead', {}, head), el('tbody', {}, ...rows)));
+}
+
+function connect() {
+  const es = new EventSource('events');
+  es.onopen = () => { $('dot').className = 'dot on'; $('connText').textContent = 'live';
+    for (const id of ['decisions', 'trades']) $(id).replaceChildren();
+    Object.keys(counts).forEach(k => counts[k] = 0); };
+  es.onerror = () => { $('dot').className = 'dot off'; $('connText').textContent = 'reconnecting…'; };
+  es.onmessage = (msg) => {
+    const ev = JSON.parse(msg.data);
+    if (ev.type === 'positions') return onPositions(ev.data || []);
+    if (ev.type === 'decision') onDecision(ev.data, ev.ts);
+    else if (ev.type === 'fill') onFill(ev.data, ev.ts);
+    else if (ev.type === 'error') onError(ev.data, ev.ts);
+    renderStats();
+  };
+}
+connect();
+</script>
+</body>
+</html>

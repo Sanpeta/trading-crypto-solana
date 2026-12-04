@@ -18,6 +18,8 @@ Detect new pools in real time → run on-chain risk checks → execute through J
 
 </div>
 
+<p align="center"><img src="docs/assets/dashboard.png" alt="Live dashboard: open positions with PnL, risk decisions and trades" width="900"></p>
+
 ---
 
 > [!WARNING]
@@ -72,8 +74,9 @@ Most Solana trading bots are either closed-source, paid Telegram bots that hold 
 | 🚀 **Execution via Jupiter Ultra** | `/order` → local signing → `/execute` (MEV protection, auto slippage & priority fees) |
 | 🧪 **Paper trading** | `DRY_RUN=true` (the default in the templates): real quotes, simulated fills, **nothing is signed** |
 | 📈 **Position management** | Take profit, stop loss, trailing stop and max hold time, marked to market every N seconds |
+| 📊 **Live dashboard** | Read-only web UI at `localhost:8080`: open positions with live PnL, every risk decision and trade, streamed over SSE |
 | ♻️ **Crash-safe state** | Open positions persisted in Redis (`positions`, `pos:<mint>`) and reloaded on restart |
-| 🐳 **One command to run** | `docker compose up` — Redis with healthcheck + 4 services |
+| 🐳 **One command to run** | `docker compose up` — Redis with healthcheck + 5 services |
 
 ## 🏗 Architecture
 
@@ -93,7 +96,8 @@ flowchart LR
     RPC -- logsSubscribe --> S
     S -- trade_signal_raw --> R
     R -- "trade_signal (BUY)" --> E
-    R -. trade_reject / trade_decisions .-> X[["👀 dashboards / alerts"]]
+    R -. trade_decisions .-> D["📊 dashboard<br/><sub>Go · read-only</sub>"]
+    E -. "trade_fills / trade_errors" .-> D
     E -- trade_fills --> P
     P -- "trade_signal (SELL)" --> E
 
@@ -121,6 +125,7 @@ All arrows between services are **Redis Pub/Sub channels**. Redis is the only sh
 | [`risk-guard`](risk-guard/src/main.rs) | Rust | `trade_signal_raw` | `trade_signal`, `trade_reject`, `trade_decisions` | ❌ |
 | [`solana-executor`](solana-executor/main.go) | Go | `trade_signal` | `trade_fills`, `trade_errors` | ✅ **only this one** |
 | [`position-manager`](position-manager/main.go) | Go | `trade_fills` | `trade_signal` (SELL) | ❌ |
+| [`dashboard`](dashboard/main.go) | Go | `trade_decisions`, `trade_fills`, `trade_errors`, `pos:*` | web UI on `127.0.0.1:8080` | ❌ |
 
 ## 📨 Message contracts (Redis)
 
@@ -267,7 +272,7 @@ cd trading-crypto-solana
 
 ```bash
 cp .env.example .env
-for s in solana-scanner risk-guard solana-executor position-manager; do cp $s/.env.example $s/.env; done
+for s in solana-scanner risk-guard solana-executor position-manager dashboard; do cp $s/.env.example $s/.env; done
 ```
 
 Fill in your RPC URLs and Jupiter API key. Everything else has sane defaults, and the executor starts in
@@ -281,6 +286,12 @@ docker compose logs -f
 ```
 
 ### 4. Watch what is happening
+
+Open the dashboard at **http://localhost:8080**. Want to see it without mainnet? Run
+`docker compose up -d redis dashboard && scripts/demo-events.sh --seed-positions`
+(and `scripts/demo-events.sh --clean` afterwards).
+
+Or straight from Redis:
 
 ```bash
 # every risk decision, with reasons and metrics
@@ -398,6 +409,19 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 </details>
 
 <details>
+<summary><b>dashboard</b></summary>
+
+| Variable | Required | Default | Description |
+|---|:---:|---|---|
+| `REDIS_ADDR` / `REDIS_PASSWORD` / `REDIS_DB` | | `redis://localhost:6379` | Redis |
+| `TRADE_DECISIONS_CHANNEL` / `TRADE_FILLS_CHANNEL` / `TRADE_ERRORS_CHANNEL` | | defaults | Channels to display |
+| `LISTEN_ADDR` | | `:8080` | HTTP address inside the container |
+| `EVENT_BUFFER` | | `200` | Events replayed to a new browser tab |
+| `POSITIONS_POLL_SECONDS` | | `2` | Positions refresh interval |
+| `DASHBOARD_PORT` (root `.env`) | | `8080` | Host port, always bound to `127.0.0.1` |
+</details>
+
+<details>
 <summary><b>position-manager</b></summary>
 
 | Variable | Required | Default | Description |
@@ -464,7 +488,7 @@ Being honest about the current state helps contributors pick what to work on:
 - [ ] Unit tests for the risk scoring and exit rules
 - [ ] New scanners: Pump.fun → PumpSwap migrations, Raydium CPMM, Meteora DLMM
 - [ ] Migrate Pub/Sub to Redis Streams (consumer groups, replay, at-least-once)
-- [ ] Prometheus metrics + Grafana dashboard
+- [ ] Prometheus metrics
 - [ ] Telegram bot: decision reports + manual "buy anyway" override
 - [ ] Per-user profiles & channel namespaces (`trade_signal:<userId>`)
 - [ ] Backtesting from historical pool launches
@@ -490,6 +514,10 @@ Want one of these? Open an issue and say you are on it 🙌
 ├── position-manager/           # 🐹 TP/SL/trailing/max-hold
 │   ├── main.go
 │   └── .env.example
+├── dashboard/                  # 🐹 read-only live web UI (SSE)
+│   ├── main.go
+│   └── web/index.html
+├── scripts/demo-events.sh      # sample events for the dashboard
 └── .github/                    # CI, issue & PR templates, dependabot
 ```
 

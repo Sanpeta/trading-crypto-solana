@@ -4,7 +4,7 @@
 version: 2
 updates:
   - package-ecosystem: gomod
-    directories: [/solana-executor, /position-manager]
+    directories: [/solana-executor, /position-manager, /dashboard]
     schedule: { interval: monthly }
     open-pull-requests-limit: 2
     groups:
@@ -37,7 +37,7 @@ updates:
 
   # Rust images stay pinned to 1.88 until the redis crate upgrade lands.
   - package-ecosystem: docker
-    directories: [/solana-executor, /position-manager]
+    directories: [/solana-executor, /position-manager, /dashboard]
     schedule: { interval: monthly }
     groups:
       go-images:

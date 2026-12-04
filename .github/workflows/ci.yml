@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [solana-executor, position-manager]
+        service: [solana-executor, position-manager, dashboard]
     defaults:
       run:
         working-directory: ${{ matrix.service }}
@@ -73,5 +73,5 @@ jobs:
       - name: Use example env files
         run: |
           cp .env.example .env
-          for s in solana-scanner risk-guard solana-executor position-manager; do cp $s/.env.example $s/.env; done
+          for s in solana-scanner risk-guard solana-executor position-manager dashboard; do cp $s/.env.example $s/.env; done
       - run: docker compose config --quiet
