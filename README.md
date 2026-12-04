@@ -193,7 +193,7 @@ A plain string containing only the mint is also accepted.
 ```
 </details>
 
-**Redis keys** (position-manager): `positions` (set of open mints) and `pos:<mint>` (hash: `amount`, `entryUsd`, `entryTs`, `peakPnlPct`).
+**Redis keys** (position-manager): `positions` (set of open mints) and `pos:<mint>` (hash: `amount`, `entryUsd`, `entryTs`, `peakPnlPct`, `sellPendingSince`).
 
 ## 🛡 Risk engine
 
@@ -379,6 +379,7 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `TRAIL_ACTIVATE_PCT` | | `0.10` | Peak needed to arm the trailing stop |
 | `TRAIL_DROP_PCT` | | `0.06` | Drop from peak that triggers the sell |
 | `CHECK_INTERVAL_SECONDS` | | `2` | Mark-to-market interval |
+| `SELL_RETRY_SECONDS` | | `30` | Min seconds between SELL retries while a sell is pending |
 </details>
 
 ## 🖥 Running without Docker
@@ -417,8 +418,7 @@ Being honest about the current state helps contributors pick what to work on:
 - The scanner only watches **Raydium AMM V4 `initialize2`**. Many launches now happen on Pump.fun / PumpSwap,
   Raydium CPMM / LaunchLab and Meteora, which are not covered yet.
 - Redis **Pub/Sub is fire-and-forget**: a message published while a consumer is down is lost (Redis Streams would fix this).
-- `position-manager` re-publishes SELL on every tick until the SELL fill arrives (the executor de-duplicates
-  only concurrent requests).
+- `position-manager` re-publishes a SELL after `SELL_RETRY_SECONDS` until the SELL fill arrives (pending state survives restarts).
 - The executor does not confirm transactions on-chain after `/execute`; it trusts the Ultra response.
 - `REDIS_PASSWORD` is not wired into the Rust services yet (use a `redis://:password@host:port` URL).
 - No automated tests yet.

@@ -28,11 +28,12 @@ type FillEvent struct {
 }
 
 type Position struct {
-	Mint       string
-	Amount     string  // token base units (string)
-	EntryUsd   float64 // custo em USD (aprox) na entrada
-	EntryTs    int64
-	PeakPnlPct float64
+	Mint             string
+	Amount           string  // token base units (string)
+	EntryUsd         float64 // custo em USD (aprox) na entrada
+	EntryTs          int64
+	PeakPnlPct       float64
+	SellPendingSince int64
 }
 
 type UltraQuoteResp struct {
@@ -107,6 +108,7 @@ func main() {
 	trailOn := getEnvFloat("TRAIL_ACTIVATE_PCT", 0.10)
 	trailDrop := getEnvFloat("TRAIL_DROP_PCT", 0.06)
 	interval := getEnvInt("CHECK_INTERVAL_SECONDS", 2)
+	sellRetry := getEnvInt("SELL_RETRY_SECONDS", 30)
 
 	rdb, err := newRedis(redisAddr, redisPass, redisDB)
 	if err != nil {
@@ -198,9 +200,15 @@ func main() {
 
 			age := int(time.Now().Unix() - pos.EntryTs)
 			if maxHold > 0 && age >= maxHold {
-				log.Printf("⏳ MAX HOLD (%ds) -> SELL %s", age, mint)
-				trySell(ctx, rdb, signalCh, pos)
-				// não remove imediatamente; espera fill SELL confirmar
+				now := time.Now().Unix()
+				if !sellPending(pos, sellRetry, now) {
+					if pos.SellPendingSince == 0 {
+						log.Printf("? MAX HOLD (%ds) -> SELL %s (reason=max_hold)", age, mint)
+					}
+					markSellPending(ctx, rdb, pos, now)
+					trySell(ctx, rdb, signalCh, pos)
+				}
+				// n?o remove imediatamente; espera fill SELL confirmar
 				continue
 			}
 
@@ -217,18 +225,36 @@ func main() {
 			}
 
 			if pnlPct <= -math.Abs(sl) {
-				log.Printf("🛑 STOP LOSS pnl=%.2f%% -> SELL %s", pnlPct*100, mint)
-				trySell(ctx, rdb, signalCh, pos)
+				now := time.Now().Unix()
+				if !sellPending(pos, sellRetry, now) {
+					if pos.SellPendingSince == 0 {
+						log.Printf("?? STOP LOSS pnl=%.2f%% -> SELL %s (reason=stop_loss)", pnlPct*100, mint)
+					}
+					markSellPending(ctx, rdb, pos, now)
+					trySell(ctx, rdb, signalCh, pos)
+				}
 				continue
 			}
 			if pnlPct >= math.Abs(tp) {
-				log.Printf("✅ TAKE PROFIT pnl=%.2f%% -> SELL %s", pnlPct*100, mint)
-				trySell(ctx, rdb, signalCh, pos)
+				now := time.Now().Unix()
+				if !sellPending(pos, sellRetry, now) {
+					if pos.SellPendingSince == 0 {
+						log.Printf("? TAKE PROFIT pnl=%.2f%% -> SELL %s (reason=take_profit)", pnlPct*100, mint)
+					}
+					markSellPending(ctx, rdb, pos, now)
+					trySell(ctx, rdb, signalCh, pos)
+				}
 				continue
 			}
 			if pos.PeakPnlPct >= math.Abs(trailOn) && (pos.PeakPnlPct-pnlPct) >= math.Abs(trailDrop) {
-				log.Printf("📉 TRAILING STOP peak=%.2f%% now=%.2f%% -> SELL %s", pos.PeakPnlPct*100, pnlPct*100, mint)
-				trySell(ctx, rdb, signalCh, pos)
+				now := time.Now().Unix()
+				if !sellPending(pos, sellRetry, now) {
+					if pos.SellPendingSince == 0 {
+						log.Printf("?? TRAILING STOP peak=%.2f%% now=%.2f%% -> SELL %s (reason=trailing)", pos.PeakPnlPct*100, pnlPct*100, mint)
+					}
+					markSellPending(ctx, rdb, pos, now)
+					trySell(ctx, rdb, signalCh, pos)
+				}
 				continue
 			}
 		}
@@ -285,6 +311,15 @@ func urlQueryEscape(s string) string {
 	return r.Replace(s)
 }
 
+func sellPending(pos *Position, sellRetry int, now int64) bool {
+	return pos.SellPendingSince > 0 && now-pos.SellPendingSince < int64(sellRetry)
+}
+
+func markSellPending(ctx context.Context, rdb *redis.Client, pos *Position, now int64) {
+	pos.SellPendingSince = now
+	_ = rdb.HSet(ctx, redisKeyPos(pos.Mint), "sellPendingSince", pos.SellPendingSince).Err()
+}
+
 func trySell(ctx context.Context, rdb *redis.Client, ch string, pos *Position) {
 	s := Signal{Action: "SELL", Mint: pos.Mint, Amount: pos.Amount}
 	b, _ := json.Marshal(s)
@@ -295,10 +330,11 @@ func persistPosition(ctx context.Context, rdb *redis.Client, p *Position) {
 	_ = rdb.SAdd(ctx, "positions", p.Mint).Err()
 	key := redisKeyPos(p.Mint)
 	_ = rdb.HSet(ctx, key, map[string]any{
-		"amount":     p.Amount,
-		"entryUsd":   fmt.Sprintf("%.10f", p.EntryUsd),
-		"entryTs":    p.EntryTs,
-		"peakPnlPct": fmt.Sprintf("%.10f", p.PeakPnlPct),
+		"amount":           p.Amount,
+		"entryUsd":         fmt.Sprintf("%.10f", p.EntryUsd),
+		"entryTs":          p.EntryTs,
+		"peakPnlPct":       fmt.Sprintf("%.10f", p.PeakPnlPct),
+		"sellPendingSince": p.SellPendingSince,
 	}).Err()
 }
 
@@ -328,11 +364,19 @@ func loadPositions(ctx context.Context, rdb *redis.Client, positions map[string]
 		entryUsd, _ := strconv.ParseFloat(h["entryUsd"], 64)
 		entryTs, _ := strconv.ParseInt(h["entryTs"], 10, 64)
 		peak, _ := strconv.ParseFloat(h["peakPnlPct"], 64)
+		sellPendingSince, _ := strconv.ParseInt(h["sellPendingSince"], 10, 64)
 		amt := h["amount"]
 		if amt == "" || entryUsd <= 0 {
 			continue
 		}
-		p := &Position{Mint: mint, Amount: amt, EntryUsd: entryUsd, EntryTs: entryTs, PeakPnlPct: peak}
+		p := &Position{
+			Mint:             mint,
+			Amount:           amt,
+			EntryUsd:         entryUsd,
+			EntryTs:          entryTs,
+			PeakPnlPct:       peak,
+			SellPendingSince: sellPendingSince,
+		}
 		mu.Lock()
 		positions[mint] = p
 		mu.Unlock()
