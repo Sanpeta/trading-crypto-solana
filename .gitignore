@@ -1,0 +1,34 @@
+# --- Secrets: NEVER commit real env files ---
+.env
+**/.env
+.env.*
+**/.env.*
+!**/.env.example
+*.pem
+*.key
+**/id.json
+**/*keypair*.json
+**/wallet*.json
+
+# --- Rust / Cargo ---
+**/target/
+**/*.rs.bk
+**/.cargo/
+**/.rustc_info.json
+
+# --- Go ---
+**/bin/
+**/dist/
+*.exe
+*.test
+*.out
+coverage.*
+
+# --- IDE / OS ---
+**/.idea/
+**/.vscode/
+.DS_Store
+**/.DS_Store
+
+# --- Logs ---
+*.log

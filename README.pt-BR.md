@@ -1,0 +1,200 @@
+<div align="center">
+
+# ⚡ trading-crypto-solana
+
+**Pipeline open source e orientado a eventos para trading de memecoins na Solana — em Rust 🦀 e Go 🐹.**
+
+Detecta pools novos em tempo real → aplica checagens de risco on-chain → executa via Jupiter Ultra → gerencia a saída com TP / SL / trailing stop.
+
+[![CI](https://github.com/Sanpeta/trading-crypto-solana/actions/workflows/ci.yml/badge.svg)](https://github.com/Sanpeta/trading-crypto-solana/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
+
+[English](README.md) · [Português (BR)](README.pt-BR.md)
+
+</div>
+
+---
+
+> [!WARNING]
+> **Este software negocia dinheiro real na mainnet.** Memecoins são extremamente arriscadas, a maioria vai a zero
+> e nenhuma checagem automática detecta todo rug pull. O projeto é disponibilizado para **fins educacionais e de pesquisa**,
+> **sem garantia** (veja a [LICENSE](LICENSE)). **Não é recomendação de investimento.**
+> Use sempre uma **carteira quente dedicada** contendo apenas o que você aceita perder.
+
+---
+
+## 💡 Por que este projeto?
+
+A maioria dos bots de trading na Solana é fechada, cobra assinatura e guarda a sua chave — ou é um script
+gigante impossível de auditar. Aqui a proposta é outra:
+
+- **Serviços pequenos e com uma única responsabilidade** — cada um cabe em um arquivo que se lê em minutos.
+- **Self-custody** — a chave privada nunca sai da sua máquina; só o executor tem acesso a ela.
+- **Decisões transparentes** — todo aprovar/rejeitar é publicado com score, motivos e métricas.
+- **Poliglota por design** — Rust onde latência e SDK Solana importam, Go onde simplicidade importa.
+- **Plugável** — os serviços só conversam via canais Redis; dá para trocar ou adicionar um em qualquer linguagem.
+
+## ✨ Funcionalidades
+
+| | |
+|---|---|
+| 🔭 **Descoberta em tempo real** | `logsSubscribe` via WebSocket na Raydium AMM V4, detecta `initialize2` (pool novo) |
+| 🛡️ **Checagens on-chain** | Mint/freeze authority, Token-2022, concentração top-10, % da dev wallet, % de LP queimado |
+| 💧 **Checagem de liquidez** | Cotação real no Jupiter Ultra para o *seu* tamanho de trade → rejeita price impact alto |
+| 📝 **Decisões auditáveis** | Toda decisão (score + motivos + métricas) vai para `trade_decisions` |
+| 🚀 **Execução via Jupiter Ultra** | `/order` → assinatura local → `/execute` (proteção MEV, slippage e priority fee automáticos) |
+| 📈 **Gestão de posição** | Take profit, stop loss, trailing stop e tempo máximo, marcados a mercado a cada N segundos |
+| ♻️ **Estado resistente a crash** | Posições persistidas no Redis (`positions`, `pos:<mint>`) e recarregadas no restart |
+| 🐳 **Sobe com um comando** | `docker compose up` — Redis com healthcheck + 4 serviços |
+
+## 🏗 Arquitetura
+
+```mermaid
+flowchart LR
+    RPC[(Solana RPC<br/>HTTP + WSS)]
+    JUP[(Jupiter<br/>Ultra API)]
+    S["🔭 solana-scanner<br/><sub>Rust</sub>"]
+    R["🛡️ risk-guard<br/><sub>Rust</sub>"]
+    E["🚀 solana-executor<br/><sub>Go</sub>"]
+    P["📈 position-manager<br/><sub>Go</sub>"]
+
+    RPC -- logsSubscribe --> S
+    S -- trade_signal_raw --> R
+    R -- "trade_signal (BUY)" --> E
+    R -. trade_reject / trade_decisions .-> X[["👀 dashboards / alertas"]]
+    E -- trade_fills --> P
+    P -- "trade_signal (SELL)" --> E
+    R <-- cotações --> JUP
+    E <-- "order / execute" --> JUP
+    P <-- cotações --> JUP
+```
+
+**Ciclo de vida de um trade**
+
+1. O `solana-scanner` vê um log `initialize2` da Raydium → busca a transação → publica o mint novo em `trade_signal_raw`.
+2. O `risk-guard` lê a conta do mint, holders, LP e uma cotação Jupiter → calcula o score → publica **PASS** em `trade_signal` ou **REJECT** em `trade_reject` (e sempre em `trade_decisions`).
+3. O `solana-executor` recebe o BUY → pede a ordem ao Ultra → assina localmente → executa → publica o **fill** em `trade_fills`.
+4. O `position-manager` abre a posição → recota a cada `CHECK_INTERVAL_SECONDS` → quando uma regra de saída dispara, publica **SELL** em `trade_signal`.
+5. O executor vende → publica o fill de SELL → a posição é encerrada e removida do Redis.
+
+| Serviço | Linguagem | Consome | Produz | Usa chave privada? |
+|---|---|---|---|---|
+| `solana-scanner` | Rust | logs WSS | `trade_signal_raw` | ❌ |
+| `risk-guard` | Rust | `trade_signal_raw` | `trade_signal`, `trade_reject`, `trade_decisions` | ❌ |
+| `solana-executor` | Go | `trade_signal` | `trade_fills` | ✅ **só ele** |
+| `position-manager` | Go | `trade_fills` | `trade_signal` (SELL) | ❌ |
+
+Os formatos JSON de cada canal estão em [Message contracts](README.md#-message-contracts-redis).
+
+## 🛡 Motor de risco
+
+Cada mint começa com score `0`. É **aprovado** quando **não há falha grave** e **score ≥ 0**.
+
+| Checagem | Passa | Falha | Falha grave? |
+|---|---:|---:|:---:|
+| Owner do mint é SPL Token / Token-2022 | — | −50 (para) | ✅ |
+| Token-2022 (com `ALLOW_TOKEN_2022=false`) | +2 se permitido | −40 | ✅ |
+| `mintAuthority` revogada | +10 | −80 | ✅ |
+| `freezeAuthority` revogada | +8 | −60 | ✅ |
+| Supply > 0 | — | −30 | |
+| Top-10 holders ≤ `MAX_TOP10_PCT` | +10 | −50 | ✅ |
+| Dev wallet ≤ `MAX_DEV_WALLET_PCT` (opcional) | +3 | −25 | |
+| Price impact Ultra ≤ `MAX_PRICE_IMPACT` | +8 | −35 | ✅ |
+| LP queimado ≥ `MIN_LP_LOCKED_PCT` | +10 | −5 (ou −40 com `REQUIRE_LP_LOCKED`) | se exigido |
+
+## 📉 Estratégia de saída
+
+| Regra | Variável | Padrão | Dispara quando |
+|---|---|---|---|
+| ⏳ Tempo máximo | `MAX_HOLD_SECONDS` | `600` | idade da posição ≥ limite |
+| 🛑 Stop loss | `STOP_LOSS_PCT` | `0.10` | PnL ≤ −10% |
+| ✅ Take profit | `TAKE_PROFIT_PCT` | `0.20` | PnL ≥ +20% |
+| 📉 Trailing stop | `TRAIL_ACTIVATE_PCT` / `TRAIL_DROP_PCT` | `0.10` / `0.06` | pico ≥ +10% **e** queda ≥ 6 p.p. do pico |
+
+## 🚀 Como rodar
+
+**Pré-requisitos:** Docker + Compose v2, um RPC Solana com WebSocket (Helius, Triton, QuickNode…),
+uma [API key da Jupiter](https://portal.jup.ag) e uma carteira **nova e dedicada** com pouco SOL.
+
+```bash
+git clone https://github.com/Sanpeta/trading-crypto-solana.git
+cd trading-crypto-solana
+
+# cria os .env a partir dos templates (eles são ignorados pelo git — nunca commite)
+cp .env.example .env
+for s in solana-scanner risk-guard solana-executor position-manager; do cp $s/.env.example $s/.env; done
+# preencha os <YOUR_...> em cada */.env
+
+docker compose up -d --build
+docker compose logs -f
+```
+
+Acompanhando:
+
+```bash
+docker exec -it solana-redis redis-cli SUBSCRIBE trade_decisions   # decisões de risco
+docker exec -it solana-redis redis-cli SUBSCRIBE trade_fills       # trades executados
+docker exec -it solana-redis redis-cli SMEMBERS positions          # posições abertas
+```
+
+### 🧪 Testar sem gastar dinheiro
+
+Suba o pipeline **sem** o executor — nada é assinado:
+
+```bash
+docker compose up -d --build redis scanner risk_guard
+docker exec -it solana-redis redis-cli PUBLISH trade_signal_raw '{"mint":"<QUALQUER_MINT>"}'
+```
+
+> [!CAUTION]
+> Publicar em `trade_signal` com o executor rodando **cria uma ordem real**.
+
+## ⚙️ Configuração
+
+Todas as variáveis estão documentadas e comentadas nos templates de cada serviço:
+[`solana-scanner/.env.example`](solana-scanner/.env.example) ·
+[`risk-guard/.env.example`](risk-guard/.env.example) ·
+[`solana-executor/.env.example`](solana-executor/.env.example) ·
+[`position-manager/.env.example`](position-manager/.env.example).
+As tabelas completas (obrigatório / padrão) estão no [README em inglês](README.md#-configuration-reference).
+
+## 🔐 Segurança
+
+- **Só o `solana-executor` vê a chave privada.** Os outros usam apenas chaves públicas.
+- Arquivos `.env` são ignorados pelo git e pelo Docker — as chaves entram em runtime, nunca na imagem.
+- O CI roda [gitleaks](https://github.com/gitleaks/gitleaks) em todo push e PR; instale o hook de pre-commit do [CONTRIBUTING.md](CONTRIBUTING.md).
+- O Redis é o plano de controle: **quem publica em `trade_signal` opera a sua carteira.** Nunca exponha a porta 6379.
+- URLs de RPC costumam carregar a API key na query string — não cole em issues nem logs.
+
+Vulnerabilidades: veja [SECURITY.md](SECURITY.md).
+
+## 🚧 Limitações conhecidas
+
+- O scanner só observa **Raydium AMM V4 `initialize2`**; Pump.fun/PumpSwap, Raydium CPMM/LaunchLab e Meteora ainda não.
+- Redis **Pub/Sub não tem garantia de entrega**: mensagem publicada com o consumidor fora do ar se perde.
+- O `position-manager` republica o SELL a cada tick até chegar o fill.
+- O executor não confirma a transação on-chain depois do `/execute`.
+- `REDIS_PASSWORD` ainda não está ligado nos serviços Rust (use `redis://:senha@host:porta`).
+- Ainda não há testes automatizados.
+
+## 🗺 Roadmap
+
+- [ ] Modo `DRY_RUN` / paper trading no executor
+- [ ] Testes unitários do score de risco e das regras de saída
+- [ ] Novos scanners: Pump.fun → PumpSwap, Raydium CPMM, Meteora DLMM
+- [ ] Migrar Pub/Sub para Redis Streams
+- [ ] Métricas Prometheus + dashboard Grafana
+- [ ] Bot Telegram com relatório e "comprar mesmo assim"
+- [ ] Perfis por usuário e namespaces de canais
+- [ ] Backtesting com lançamentos históricos
+
+## 🤝 Contribuindo
+
+Contribuições são muito bem-vindas — scanners, checagens de risco, estratégias de saída, testes, docs e traduções.
+Leia o [CONTRIBUTING.md](CONTRIBUTING.md) e **nunca inclua chaves reais** num PR.
+Se o projeto te ajudou, deixe uma ⭐!
+
+## 📄 Licença
+
+[MIT](LICENSE) © Sidnei de Souza Junior — sem afiliação com Solana Foundation, Jupiter, Raydium ou Helius.

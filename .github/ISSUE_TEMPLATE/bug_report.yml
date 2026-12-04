@@ -1,0 +1,37 @@
+name: Bug report
+description: Something is not working as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ⚠️ **Never paste private keys, API keys or full RPC URLs** (they often contain your API key).
+        Security problems → use private vulnerability reporting instead (see SECURITY.md).
+  - type: dropdown
+    id: service
+    attributes:
+      label: Service
+      options: [solana-scanner, risk-guard, solana-executor, position-manager, docker-compose, other]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (redacted)
+      render: shell
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "macOS 15 / Docker 27 / commit abc123"

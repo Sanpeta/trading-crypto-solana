@@ -1,0 +1,97 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: solana-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command: >
+      sh -c 'if [ -n "$$REDIS_PASSWORD" ];
+             then redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD";
+             else redis-server --appendonly yes;
+             fi'
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  scanner:
+    build:
+      context: .
+      dockerfile: solana-scanner/Dockerfile
+    container_name: solana-scanner
+    env_file:
+      - solana-scanner/.env
+    environment:
+      # dentro do docker compose, NÃO use localhost:
+      REDIS_ADDR: redis://redis:6379
+      # canal de saída do scanner:
+      REDIS_CHANNEL: trade_signal_raw
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  risk_guard:
+    build:
+      context: .
+      dockerfile: risk-guard/Dockerfile
+    container_name: risk-guard
+    env_file:
+      - risk-guard/.env
+    environment:
+      REDIS_ADDR: redis://redis:6379
+
+      TRADE_SIGNAL_RAW_CHANNEL: trade_signal_raw
+      TRADE_SIGNAL_CHANNEL: trade_signal
+      TRADE_REJECT_CHANNEL: trade_reject
+      TRADE_DECISIONS_CHANNEL: trade_decisions
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  executor:
+    build:
+      context: .
+      dockerfile: solana-executor/Dockerfile
+    container_name: solana-executor
+    env_file:
+      - solana-executor/.env
+    environment:
+      # executor (Go) quer host:port
+      REDIS_ADDR: redis:6379
+
+      # canal que ele consome (BUY/SELL)
+      TRADE_SIGNAL_CHANNEL: trade_signal
+
+      # canal onde ele publica fills (BUY/SELL executados)
+      TRADE_FILLS_CHANNEL: trade_fills
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  position_manager:
+    build:
+      context: .
+      dockerfile: position-manager/Dockerfile
+    container_name: position-manager
+    env_file:
+      - position-manager/.env
+    environment:
+      REDIS_ADDR: redis://redis:6379
+      TRADE_FILLS_CHANNEL: trade_fills
+      TRADE_SIGNAL_CHANNEL: trade_signal
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  redis_data:

@@ -1,0 +1,716 @@
+use anyhow::{anyhow, Context, Result};
+use dotenvy::dotenv;
+use futures_util::StreamExt;
+use log::{error, info, warn};
+use redis::AsyncCommands;
+use serde::{Deserialize, Serialize};
+use solana_client::{
+    nonblocking::rpc_client::RpcClient,
+    rpc_config::RpcTransactionConfig,
+    rpc_request::TokenAccountsFilter,
+};
+use solana_commitment_config::CommitmentConfig;
+use solana_sdk::{pubkey::Pubkey, signature::Signature};
+use solana_transaction_status::{option_serializer::OptionSerializer, UiTransactionEncoding};
+use std::{
+    collections::HashMap,
+    str::FromStr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
+const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+// SPL Token program ids
+const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_2022_PROGRAM_ID: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+
+// Incinerator (burn/dead address)
+const INCINERATOR: &str = "1nc1nerator11111111111111111111111111111111";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RawSignal {
+    mint: String,
+    sig: Option<String>,
+    source: Option<String>,
+    ts: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct Decision {
+    mint: String,
+    sig: Option<String>,
+    pass: bool,
+    score: i32,
+    reasons: Vec<String>,
+    metrics: Metrics,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+struct Metrics {
+    token_program: String,
+    mint_authority: Option<String>,
+    freeze_authority: Option<String>,
+    supply_raw: String,
+    decimals: u8,
+    top10_pct: Option<f64>,
+    dev_wallet_pct: Option<f64>,
+    ultra_price_impact: Option<f64>,
+    ultra_slippage_bps: Option<i32>,
+    ultra_fees_sol: Option<FeesSol>,
+    lp_mint_guess: Option<String>,
+    lp_locked_pct: Option<f64>, // share held by incinerator (best-effort)
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FeesSol {
+    signature: f64,
+    priority: f64,
+    rent: f64,
+    est_total_in_plus_fees: f64, // if input is SOL
+}
+
+#[derive(Debug, Clone)]
+struct Settings {
+    rpc_url: String,
+    redis_url: String,
+
+    ch_raw: String,
+    ch_pass: String,
+    ch_reject: String,
+    ch_decisions: String,
+
+    input_mint: String,
+    amount_lamports: u64,
+
+    taker_pubkey: String,
+    jup_base: String, // https://api.jup.ag
+    jup_api_key: String,
+
+    // guard rails
+    allow_token_2022: bool,
+    require_lp_locked: bool,
+    min_lp_locked_pct: f64,
+    max_top10_pct: f64,
+    max_price_impact: f64,
+    max_dev_wallet_pct: f64,
+
+    // optional
+    dev_wallet: Option<String>,
+
+    cooldown_secs: u64,
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    match std::env::var(key).ok().map(|v| v.to_lowercase()) {
+        Some(v) if v == "1" || v == "true" || v == "yes" => true,
+        Some(v) if v == "0" || v == "false" || v == "no" => false,
+        _ => default,
+    }
+}
+
+fn env_f64(key: &str, default: f64) -> f64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(default)
+}
+
+fn env_u64(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn env_string(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.to_string()).trim().to_string()
+}
+
+/// Strips the query string (where providers like Helius put the API key)
+/// so the URL can be logged safely.
+fn redact_url(url: &str) -> String {
+    match url.split_once('?') {
+        Some((base, _)) => format!("{base}?<redacted>"),
+        None => url.to_string(),
+    }
+}
+
+fn load_settings() -> Result<Settings> {
+    let rpc_url = env_string("SOLANA_RPC_URL", "");
+    if rpc_url.is_empty() {
+        return Err(anyhow!("SOLANA_RPC_URL não definido"));
+    }
+
+    let redis_url = env_string("REDIS_ADDR", "redis://localhost:6379");
+
+    let ch_raw = env_string("TRADE_SIGNAL_RAW_CHANNEL", "trade_signal_raw");
+    let ch_pass = env_string("TRADE_SIGNAL_CHANNEL", "trade_signal");
+    let ch_reject = env_string("TRADE_REJECT_CHANNEL", "trade_reject");
+    let ch_decisions = env_string("TRADE_DECISIONS_CHANNEL", "trade_decisions");
+
+    let input_mint = env_string("INPUT_MINT", WSOL_MINT);
+    let amount_lamports = env_u64("AMOUNT_LAMPORTS", 1_000_000);
+
+    let taker_pubkey = env_string("RISK_TAKER_PUBKEY", "");
+    if taker_pubkey.is_empty() {
+        return Err(anyhow!("RISK_TAKER_PUBKEY não definido (pubkey que vai comprar)"));
+    }
+
+    let mut jup_base = env_string("JUP_BASE", "https://api.jup.ag");
+    jup_base = jup_base.trim_end_matches('/').to_string();
+    jup_base = jup_base.trim_end_matches("/ultra").to_string(); // evita base errada
+    let jup_api_key = env_string("JUP_API_KEY", "");
+
+    Ok(Settings {
+        rpc_url,
+        redis_url,
+        ch_raw,
+        ch_pass,
+        ch_reject,
+        ch_decisions,
+        input_mint,
+        amount_lamports,
+        taker_pubkey,
+        jup_base,
+        jup_api_key,
+
+        allow_token_2022: env_bool("ALLOW_TOKEN_2022", false),
+        require_lp_locked: env_bool("REQUIRE_LP_LOCKED", false),
+        min_lp_locked_pct: env_f64("MIN_LP_LOCKED_PCT", 0.95),
+        max_top10_pct: env_f64("MAX_TOP10_PCT", 0.35),
+        max_price_impact: env_f64("MAX_PRICE_IMPACT", 0.15),
+        max_dev_wallet_pct: env_f64("MAX_DEV_WALLET_PCT", 0.03),
+
+        dev_wallet: {
+            let v = env_string("DEV_WALLET_PUBKEY", "");
+            if v.is_empty() { None } else { Some(v) }
+        },
+
+        cooldown_secs: env_u64("MINT_COOLDOWN_SECS", 600),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct UltraOrderResp {
+    // fields we care about
+    #[serde(default)]
+    priceImpact: Option<f64>,
+    #[serde(default)]
+    slippageBps: Option<i32>,
+
+    #[serde(default)]
+    signatureFeeLamports: Option<u64>,
+    #[serde(default)]
+    prioritizationFeeLamports: Option<u64>,
+    #[serde(default)]
+    rentFeeLamports: Option<u64>,
+
+    #[serde(default)]
+    inUsdValue: Option<f64>,
+    #[serde(default)]
+    outUsdValue: Option<f64>,
+    #[serde(default)]
+    swapUsdValue: Option<f64>,
+
+    #[serde(default)]
+    requestId: Option<String>,
+
+    #[serde(default)]
+    errorCode: Option<i64>,
+    #[serde(default)]
+    errorMessage: Option<String>,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    dotenv().ok();
+    env_logger::init();
+
+    let s = load_settings()?;
+    info!("🛡️ Risk Guard iniciando...");
+    info!("Redis: {}", s.redis_url);
+    info!("RPC: {}", redact_url(&s.rpc_url));
+    info!("Raw channel: {} -> Pass: {}", s.ch_raw, s.ch_pass);
+
+    let rpc = Arc::new(RpcClient::new(s.rpc_url.clone()));
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .build()
+        .context("reqwest build")?;
+
+    // Redis: 1 conn pubsub + 1 conn multiplex para publish
+    let rclient = redis::Client::open(s.redis_url.clone())?;
+    let mut pubsub_conn = rclient.get_async_connection().await?;
+    let mut pubsub = pubsub_conn.into_pubsub();
+    pubsub.subscribe(s.ch_raw.clone()).await?;
+
+    let mut pub_conn = rclient.get_multiplexed_async_connection().await?;
+
+    // cooldown map (mint -> last_processed)
+    let cooldown = Arc::new(tokio::sync::Mutex::new(HashMap::<String, Instant>::new()));
+
+    let mut stream = pubsub.on_message();
+    while let Some(msg) = stream.next().await {
+        let payload: String = match msg.get_payload() {
+            Ok(v) => v,
+            Err(e) => {
+                error!("payload inválido: {e}");
+                continue;
+            }
+        };
+
+        let rpc = rpc.clone();
+        let http = http.clone();
+        let s = s.clone();
+        let cooldown = cooldown.clone();
+        let mut pub_conn_cloned = pub_conn.clone();
+
+        tokio::spawn(async move {
+            if let Err(e) = handle_one(payload, rpc, http, s, cooldown, &mut pub_conn_cloned).await {
+                error!("handle_one erro: {e:?}");
+            }
+        });
+    }
+
+    Ok(())
+}
+
+async fn handle_one(
+    payload: String,
+    rpc: Arc<RpcClient>,
+    http: reqwest::Client,
+    s: Settings,
+    cooldown: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
+    pub_conn: &mut redis::aio::MultiplexedConnection,
+) -> Result<()> {
+    let sig_obj: RawSignal = match serde_json::from_str::<RawSignal>(&payload) {
+        Ok(v) => v,
+        Err(_) => RawSignal { mint: payload.trim().to_string(), sig: None, source: None, ts: None },
+    };
+
+    let mint = sig_obj.mint.trim().to_string();
+    if mint.is_empty() {
+        return Ok(());
+    }
+
+    // cooldown (evita reprocessar o mesmo mint em loop)
+    {
+        let mut map = cooldown.lock().await;
+        let now = Instant::now();
+        map.retain(|_, t| now.duration_since(*t) < Duration::from_secs(s.cooldown_secs));
+        if let Some(last) = map.get(&mint) {
+            if now.duration_since(*last) < Duration::from_secs(s.cooldown_secs) {
+                info!("⏭️ cooldown ativo, ignorando mint {}", mint);
+                return Ok(());
+            }
+        }
+        map.insert(mint.clone(), now);
+    }
+
+    let decision = analyze_mint(&mint, sig_obj.sig.as_deref(), &rpc, &http, &s).await?;
+
+    // publica decisão detalhada (log/auditoria)
+    let decision_json = serde_json::to_string(&decision)?;
+    let _: () = pub_conn.publish(s.ch_decisions.clone(), decision_json).await?;
+
+    if decision.pass {
+        info!("✅ PASS {} | score={} | reasons={:?}", decision.mint, decision.score, decision.reasons);
+        // executor espera só o mint no trade_signal
+        let _: () = pub_conn.publish(s.ch_pass.clone(), decision.mint.clone()).await?;
+    } else {
+        warn!("❌ REJECT {} | score={} | reasons={:?}", decision.mint, decision.score, decision.reasons);
+        let reject_json = serde_json::to_string(&decision)?;
+        let _: () = pub_conn.publish(s.ch_reject.clone(), reject_json).await?;
+    }
+
+    Ok(())
+}
+
+async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, http: &reqwest::Client, s: &Settings) -> Result<Decision> {
+    let mut reasons = vec![];
+    let mut score: i32 = 0;
+    let mut metrics = Metrics::default();
+
+    let mint = Pubkey::from_str(mint_str).context("mint pubkey inválido")?;
+
+    // --- 1) Mint account (mintable/freezable + token program)
+    let acct = rpc.get_account(&mint).await.context("get_account(mint)")?;
+    let owner = acct.owner.to_string();
+    metrics.token_program = owner.clone();
+
+    let is_token_2022 = owner == TOKEN_2022_PROGRAM_ID;
+    let is_token_prog = owner == TOKEN_PROGRAM_ID || is_token_2022;
+
+    if !is_token_prog {
+        reasons.push(format!("mint owner não é token program (owner={})", owner));
+        score -= 50;
+        return Ok(Decision {
+            mint: mint_str.to_string(),
+            sig: sig_opt.map(|s| s.to_string()),
+            pass: false,
+            score,
+            reasons,
+            metrics,
+        });
+    }
+
+    if is_token_2022 && !s.allow_token_2022 {
+        reasons.push("Token-2022 detectado e ALLOW_TOKEN_2022=false".to_string());
+        score -= 40;
+    } else if is_token_2022 && s.allow_token_2022 {
+        score += 2;
+    }
+
+    let (mint_auth, freeze_auth, decimals_guess) = parse_mint_authorities(&acct.data)?;
+    metrics.mint_authority = mint_auth.map(|p| p.to_string());
+    metrics.freeze_authority = freeze_auth.map(|p| p.to_string());
+    metrics.decimals = decimals_guess;
+
+    if mint_auth.is_some() {
+        reasons.push("mintAuthority != None (mintável)".to_string());
+        score -= 80;
+    } else {
+        score += 10;
+    }
+
+    if freeze_auth.is_some() {
+        reasons.push("freezeAuthority != None (freezable)".to_string());
+        score -= 60;
+    } else {
+        score += 8;
+    }
+
+    // --- 2) Supply + Top10 concentration
+    let supply = rpc.get_token_supply(&mint).await.context("get_token_supply")?;
+    metrics.supply_raw = supply.amount.clone();
+    metrics.decimals = supply.decimals;
+
+    let supply_raw = supply.amount.parse::<u128>().unwrap_or(0);
+    if supply_raw == 0 {
+        reasons.push("supply=0 (muito cedo / inválido)".to_string());
+        score -= 30;
+    }
+
+    let top = rpc.get_token_largest_accounts(&mint).await.context("get_token_largest_accounts")?;
+    let mut top10_sum: u128 = 0;
+    for (i, bal) in top.iter().take(10).enumerate() {
+        let a = bal.amount.amount.parse::<u128>().unwrap_or(0);
+        top10_sum = top10_sum.saturating_add(a);
+        if i == 0 && a == 0 {
+            // nada
+        }
+    }
+
+    if supply_raw > 0 {
+        let top10_pct = (top10_sum as f64) / (supply_raw as f64);
+        metrics.top10_pct = Some(top10_pct);
+
+        if top10_pct > s.max_top10_pct {
+            reasons.push(format!("Top10 muito concentrado: {:.2}% > {:.2}%", top10_pct * 100.0, s.max_top10_pct * 100.0));
+            score -= 50;
+        } else {
+            score += 10;
+        }
+    }
+
+    // --- 3) Dev wallet share (opcional)
+    if let Some(dev_wallet_str) = s.dev_wallet.as_deref() {
+        if let Ok(dev_pk) = Pubkey::from_str(dev_wallet_str) {
+            if let Ok(dev_raw) = dev_wallet_token_raw(rpc, &dev_pk, &mint).await {
+                if supply_raw > 0 {
+                    let dev_pct = (dev_raw as f64) / (supply_raw as f64);
+                    metrics.dev_wallet_pct = Some(dev_pct);
+
+                    if dev_pct > s.max_dev_wallet_pct {
+                        reasons.push(format!("Dev wallet muito grande: {:.2}% > {:.2}%", dev_pct * 100.0, s.max_dev_wallet_pct * 100.0));
+                        score -= 25;
+                    } else {
+                        score += 3;
+                    }
+                }
+            }
+        }
+    }
+
+    // --- 4) Ultra /order (priceImpact / slippage / fees estimadas)
+    if s.jup_api_key.is_empty() {
+        reasons.push("JUP_API_KEY vazio (não consegui checar Ultra /order)".to_string());
+        score -= 5;
+    } else {
+        match ultra_order(http, s, mint_str).await {
+            Ok(u) => {
+                if let Some(pi_raw) = u.priceImpact {
+                    let pi = pi_raw.abs();
+                    metrics.ultra_price_impact = Some(pi);
+                    if pi > s.max_price_impact {
+                        reasons.push(format!("priceImpact alto: {:.2}% > {:.2}%", pi * 100.0, s.max_price_impact * 100.0));
+                        score -= 35;
+                    } else {
+                        score += 8;
+                    }
+                } else {
+                    reasons.push("Ultra /order sem priceImpact".to_string());
+                    score -= 3;
+                }
+
+                metrics.ultra_slippage_bps = u.slippageBps;
+
+                if let (Some(sig_fee), Some(pri_fee), Some(rent_fee)) =
+                    (u.signatureFeeLamports, u.prioritizationFeeLamports, u.rentFeeLamports)
+                {
+                    let signature = sig_fee as f64 / 1e9;
+                    let priority = pri_fee as f64 / 1e9;
+                    let rent = rent_fee as f64 / 1e9;
+
+                    let mut est_total = signature + priority + rent;
+                    if s.input_mint == WSOL_MINT {
+                        est_total += (s.amount_lamports as f64) / 1e9;
+                    }
+
+                    metrics.ultra_fees_sol = Some(FeesSol {
+                        signature,
+                        priority,
+                        rent,
+                        est_total_in_plus_fees: est_total,
+                    });
+                }
+            }
+            Err(e) => {
+                reasons.push(format!("Ultra /order falhou: {e}"));
+                score -= 10;
+            }
+        }
+    }
+
+    // --- 5) LP “burn/locked” (best-effort) usando a tx signature (se veio do scanner)
+    if let Some(sig_str) = sig_opt {
+        if let Ok(sig) = Signature::from_str(sig_str) {
+            if let Ok(lp_guess) = guess_lp_mint_from_signature(rpc, &sig, mint_str).await {
+                metrics.lp_mint_guess = lp_guess.clone();
+                if let Some(lp_mint_str) = lp_guess.as_deref() {
+                    if let Ok(lp_locked_pct) = lp_locked_pct_incinerator(rpc, lp_mint_str).await {
+                        metrics.lp_locked_pct = Some(lp_locked_pct);
+
+                        if lp_locked_pct >= s.min_lp_locked_pct {
+                            score += 10;
+                        } else {
+                            let msg = format!("LP não parece lockado/burned o suficiente: {:.2}% < {:.2}%",
+                                lp_locked_pct * 100.0,
+                                s.min_lp_locked_pct * 100.0
+                            );
+                            if s.require_lp_locked {
+                                reasons.push(msg);
+                                score -= 40;
+                            } else {
+                                reasons.push(format!("{msg} (REQUIRE_LP_LOCKED=false)"));
+                                score -= 5;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if s.require_lp_locked {
+        reasons.push("REQUIRE_LP_LOCKED=true mas não veio sig (não deu pra checar LP)".to_string());
+        score -= 20;
+    }
+
+    // --- decisão final
+    let hard_fail = reasons.iter().any(|r| {
+        r.contains("mintAuthority") ||
+        r.contains("freezeAuthority") ||
+        r.contains("Token-2022 detectado") ||
+        r.contains("Top10 muito concentrado") ||
+        r.contains("priceImpact alto") ||
+        (s.require_lp_locked && r.contains("LP não parece"))
+    });
+
+    let pass = !hard_fail && score >= 0;
+
+    Ok(Decision {
+        mint: mint_str.to_string(),
+        sig: sig_opt.map(|s| s.to_string()),
+        pass,
+        score,
+        reasons,
+        metrics,
+    })
+}
+
+// --------------------- RPC helpers ---------------------
+
+fn parse_mint_authorities(data: &[u8]) -> Result<(Option<Pubkey>, Option<Pubkey>, u8)> {
+    // SPL Mint base layout starts at 0..82 (Token-2022 may have extensions after)
+    if data.len() < 82 {
+        return Err(anyhow!("mint account data muito curta: {}", data.len()));
+    }
+
+    let (mint_auth, _) = parse_coption_pubkey(data, 0)?;
+    // supply at 36..44 (ignore)
+    let decimals = data[44];
+    // is_initialized at 45 (ignore)
+    let (freeze_auth, _) = parse_coption_pubkey(data, 46)?;
+
+    Ok((mint_auth, freeze_auth, decimals))
+}
+
+fn parse_coption_pubkey(data: &[u8], offset: usize) -> Result<(Option<Pubkey>, usize)> {
+    if data.len() < offset + 4 {
+        return Err(anyhow!("coption overflow"));
+    }
+    let tag = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+    if tag == 0 {
+        Ok((None, offset + 4))
+    } else if tag == 1 {
+        let start = offset + 4;
+        let end = start + 32;
+        if data.len() < end {
+            return Err(anyhow!("coption pubkey overflow"));
+        }
+        let pk = Pubkey::new_from_array(data[start..end].try_into().unwrap());
+        Ok((Some(pk), end))
+    } else {
+        Err(anyhow!("coption tag inválida: {}", tag))
+    }
+}
+
+async fn dev_wallet_token_raw(rpc: &RpcClient, owner: &Pubkey, mint: &Pubkey) -> Result<u128> {
+    let accounts = rpc
+        .get_token_accounts_by_owner(owner, TokenAccountsFilter::Mint(*mint))
+        .await
+        .context("get_token_accounts_by_owner(dev)")?;
+
+    let mut total: u128 = 0;
+
+    for keyed in accounts {
+        // keyed.pubkey é String
+        let acc_pk = match Pubkey::from_str(&keyed.pubkey) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+
+        // pega o balance via RPC (sem depender do UiAccountData)
+        if let Ok(ui) = rpc.get_token_account_balance(&acc_pk).await {
+            let amt = ui.amount.parse::<u128>().unwrap_or(0);
+            total = total.saturating_add(amt);
+        }
+    }
+
+    Ok(total)
+}
+
+
+async fn guess_lp_mint_from_signature(rpc: &RpcClient, sig: &Signature, token_mint: &str) -> Result<Option<String>> {
+    let tx = rpc
+        .get_transaction_with_config(
+            sig,
+            RpcTransactionConfig {
+                encoding: Some(UiTransactionEncoding::Json),
+                commitment: Some(CommitmentConfig::confirmed()),
+                max_supported_transaction_version: Some(0),
+            },
+        )
+        .await
+        .context("get_transaction_with_config")?;
+
+    let mut mints: Vec<String> = vec![];
+
+    if let Some(meta) = tx.transaction.meta {
+        // prefer post balances
+        if let OptionSerializer::Some(post) = meta.post_token_balances {
+            for b in post {
+                mints.push(b.mint);
+            }
+        } else if let OptionSerializer::Some(pre) = meta.pre_token_balances {
+            for b in pre {
+                mints.push(b.mint);
+            }
+        }
+    }
+
+    mints.sort();
+    mints.dedup();
+
+    let filtered: Vec<String> = mints
+        .into_iter()
+        .filter(|m| m != WSOL_MINT && m != USDC_MINT && m != token_mint)
+        .collect();
+
+    // heurística: se sobrou exatamente 1 mint além do token, é um forte candidato a LP mint
+    if filtered.len() == 1 {
+        Ok(Some(filtered[0].clone()))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn lp_locked_pct_incinerator(rpc: &RpcClient, lp_mint_str: &str) -> Result<f64> {
+    let lp_mint = Pubkey::from_str(lp_mint_str).context("lp mint inválido")?;
+    let supply = rpc.get_token_supply(&lp_mint).await.context("get_token_supply(lp)")?;
+    let supply_raw = supply.amount.parse::<u128>().unwrap_or(0);
+    if supply_raw == 0 {
+        return Ok(0.0);
+    }
+
+    let largest = rpc.get_token_largest_accounts(&lp_mint).await.context("get_token_largest_accounts(lp)")?;
+    let incinerator_pk = Pubkey::from_str(INCINERATOR).unwrap();
+
+    let mut incinerator_amt: u128 = 0;
+    for bal in largest.iter().take(10) {
+        let token_acc = Pubkey::from_str(&bal.address).ok();
+        if token_acc.is_none() {
+            continue;
+        }
+        let token_acc = token_acc.unwrap();
+        let acc = rpc.get_account(&token_acc).await.ok();
+        if acc.is_none() {
+            continue;
+        }
+        let data = acc.unwrap().data;
+        if data.len() < 72 {
+            continue;
+        }
+        // token account layout:
+        // 0..32 mint, 32..64 owner, 64..72 amount
+        let owner = Pubkey::new_from_array(data[32..64].try_into().unwrap());
+        let amt = u64::from_le_bytes(data[64..72].try_into().unwrap()) as u128;
+
+        if owner == incinerator_pk {
+            incinerator_amt = incinerator_amt.saturating_add(amt);
+        }
+    }
+
+    Ok((incinerator_amt as f64) / (supply_raw as f64))
+}
+
+// --------------------- Ultra /order ---------------------
+
+async fn ultra_order(http: &reqwest::Client, s: &Settings, output_mint: &str) -> Result<UltraOrderResp> {
+    let url = format!(
+        "{}/ultra/v1/order?inputMint={}&outputMint={}&amount={}&taker={}",
+        s.jup_base, s.input_mint, output_mint, s.amount_lamports, s.taker_pubkey
+    );
+
+    let mut req = http.get(url);
+    req = req.header("x-api-key", s.jup_api_key.clone());
+
+    let resp = req.send().await.context("ultra order send")?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+
+    if !status.is_success() {
+        return Err(anyhow!("Ultra HTTP {}: {}", status.as_u16(), text));
+    }
+
+    let out: UltraOrderResp = serde_json::from_str(&text).context("parse ultra order json")?;
+    if out.errorMessage.is_some() || out.errorCode.is_some() {
+        return Err(anyhow!(
+            "Ultra order error {:?}: {:?}",
+            out.errorCode,
+            out.errorMessage
+        ));
+    }
+    Ok(out)
+}
