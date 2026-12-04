@@ -25,6 +25,7 @@ type FillEvent struct {
 	OutUsdValue float64 `json:"outUsdValue"`
 	Signature   string  `json:"signature"`
 	Ts          int64   `json:"ts"`
+	DryRun      bool    `json:"dryRun,omitempty"`
 }
 
 type Position struct {
@@ -33,6 +34,16 @@ type Position struct {
 	EntryUsd   float64 // custo em USD (aprox) na entrada
 	EntryTs    int64
 	PeakPnlPct float64
+	DryRun     bool
+}
+
+func (p *Position) tag() string { return dryTag(p.DryRun) }
+
+func dryTag(dry bool) string {
+	if dry {
+		return "[DRY] "
+	}
+	return ""
 }
 
 type UltraQuoteResp struct {
@@ -152,6 +163,7 @@ func main() {
 					Amount:   amt,
 					EntryUsd: entryUsd,
 					EntryTs:  time.Now().Unix(),
+					DryRun:   fill.DryRun,
 				}
 
 				mu.Lock()
@@ -159,7 +171,7 @@ func main() {
 				mu.Unlock()
 
 				persistPosition(ctx, rdb, pos)
-				log.Printf("📌 NOVA POSIÇÃO: %s amount=%s entryUsd=%.4f sig=%s", mint, amt, entryUsd, shortSig(fill.Signature))
+				log.Printf("📌 %sNOVA POSIÇÃO: %s amount=%s entryUsd=%.4f sig=%s", pos.tag(), mint, amt, entryUsd, shortSig(fill.Signature))
 				continue
 			}
 
@@ -170,7 +182,7 @@ func main() {
 				mu.Unlock()
 				if ok {
 					removePosition(ctx, rdb, &mu, positions, mint)
-					log.Printf("🏁 POSIÇÃO ENCERRADA: %s (sig=%s)", mint, shortSig(fill.Signature))
+					log.Printf("🏁 %sPOSIÇÃO ENCERRADA: %s (sig=%s)", dryTag(fill.DryRun), mint, shortSig(fill.Signature))
 				}
 				continue
 			}
@@ -198,18 +210,24 @@ func main() {
 
 			age := int(time.Now().Unix() - pos.EntryTs)
 			if maxHold > 0 && age >= maxHold {
-				log.Printf("⏳ MAX HOLD (%ds) -> SELL %s", age, mint)
+				log.Printf("⏳ %sMAX HOLD (%ds) -> SELL %s", pos.tag(), age, mint)
 				trySell(ctx, rdb, signalCh, pos)
 				// não remove imediatamente; espera fill SELL confirmar
 				continue
 			}
 
-			outUsd, err := quoteOutUsd(jupBase, jupKey, taker, pos.Mint, outputMint, pos.Amount)
+			// a dry-run position is not in the wallet: quote without a taker
+			quoteTaker := taker
+			if pos.DryRun {
+				quoteTaker = ""
+			}
+			outUsd, err := quoteOutUsd(jupBase, jupKey, quoteTaker, pos.Mint, outputMint, pos.Amount)
 			if err != nil {
 				continue
 			}
 
 			pnlPct := (outUsd - pos.EntryUsd) / pos.EntryUsd
+			recordMark(ctx, rdb, pos, outUsd, pnlPct)
 
 			if pnlPct > pos.PeakPnlPct {
 				pos.PeakPnlPct = pnlPct
@@ -217,17 +235,17 @@ func main() {
 			}
 
 			if pnlPct <= -math.Abs(sl) {
-				log.Printf("🛑 STOP LOSS pnl=%.2f%% -> SELL %s", pnlPct*100, mint)
+				log.Printf("🛑 %sSTOP LOSS pnl=%.2f%% -> SELL %s", pos.tag(), pnlPct*100, mint)
 				trySell(ctx, rdb, signalCh, pos)
 				continue
 			}
 			if pnlPct >= math.Abs(tp) {
-				log.Printf("✅ TAKE PROFIT pnl=%.2f%% -> SELL %s", pnlPct*100, mint)
+				log.Printf("✅ %sTAKE PROFIT pnl=%.2f%% -> SELL %s", pos.tag(), pnlPct*100, mint)
 				trySell(ctx, rdb, signalCh, pos)
 				continue
 			}
 			if pos.PeakPnlPct >= math.Abs(trailOn) && (pos.PeakPnlPct-pnlPct) >= math.Abs(trailDrop) {
-				log.Printf("📉 TRAILING STOP peak=%.2f%% now=%.2f%% -> SELL %s", pos.PeakPnlPct*100, pnlPct*100, mint)
+				log.Printf("📉 %sTRAILING STOP peak=%.2f%% now=%.2f%% -> SELL %s", pos.tag(), pos.PeakPnlPct*100, pnlPct*100, mint)
 				trySell(ctx, rdb, signalCh, pos)
 				continue
 			}
@@ -299,6 +317,16 @@ func persistPosition(ctx context.Context, rdb *redis.Client, p *Position) {
 		"entryUsd":   fmt.Sprintf("%.10f", p.EntryUsd),
 		"entryTs":    p.EntryTs,
 		"peakPnlPct": fmt.Sprintf("%.10f", p.PeakPnlPct),
+		"dryRun":     strconv.FormatBool(p.DryRun),
+	}).Err()
+}
+
+// recordMark stores the latest mark-to-market so dashboards can show live PnL.
+func recordMark(ctx context.Context, rdb *redis.Client, p *Position, outUsd, pnlPct float64) {
+	_ = rdb.HSet(ctx, redisKeyPos(p.Mint), map[string]any{
+		"lastUsd":    fmt.Sprintf("%.10f", outUsd),
+		"lastPnlPct": fmt.Sprintf("%.10f", pnlPct),
+		"lastTs":     time.Now().Unix(),
 	}).Err()
 }
 
@@ -332,7 +360,8 @@ func loadPositions(ctx context.Context, rdb *redis.Client, positions map[string]
 		if amt == "" || entryUsd <= 0 {
 			continue
 		}
-		p := &Position{Mint: mint, Amount: amt, EntryUsd: entryUsd, EntryTs: entryTs, PeakPnlPct: peak}
+		dry, _ := strconv.ParseBool(h["dryRun"])
+		p := &Position{Mint: mint, Amount: amt, EntryUsd: entryUsd, EntryTs: entryTs, PeakPnlPct: peak, DryRun: dry}
 		mu.Lock()
 		positions[mint] = p
 		mu.Unlock()

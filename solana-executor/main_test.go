@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestUltraExecuteRespSucceeded(t *testing.T) {
 	cases := []struct {
@@ -28,5 +31,30 @@ func TestParseSignal(t *testing.T) {
 	s := parseSignal(`{"action":"sell","mint":" M ","amount":"10"}`)
 	if s.Action != "SELL" || s.Mint != "M" || s.Amount != "10" {
 		t.Errorf("json sell: got %+v", s)
+	}
+}
+
+func TestBuildDryRunFill(t *testing.T) {
+	order := UltraOrderResp{InAmount: "10000000", OutAmount: " 813498 ", InUsdValue: 1.9, OutUsdValue: 1.85}
+	f := buildDryRunFill(order, "BUY", "MintXYZ123", time.Unix(1700000000, 0))
+	if !f.DryRun || f.Action != "BUY" || f.Mint != "MintXYZ123" {
+		t.Fatalf("unexpected fill: %+v", f)
+	}
+	if f.InAmount != "10000000" || f.OutAmount != "813498" || f.InUsdValue != 1.9 {
+		t.Errorf("amounts not copied from quote: %+v", f)
+	}
+	if f.Signature != "DRYRUN-1700000000-MintXY" {
+		t.Errorf("signature = %q", f.Signature)
+	}
+}
+
+func TestEnvBool(t *testing.T) {
+	t.Setenv("X_BOOL", "TRUE")
+	if !envBool("X_BOOL", false) {
+		t.Error("TRUE should be true")
+	}
+	t.Setenv("X_BOOL", "garbage")
+	if envBool("X_BOOL", false) {
+		t.Error("garbage should fall back to default")
 	}
 }

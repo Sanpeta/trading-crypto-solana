@@ -40,6 +40,7 @@ type FillEvent struct {
 	OutUsdValue float64 `json:"outUsdValue"`
 	Signature   string  `json:"signature"`
 	Ts          int64   `json:"ts"`
+	DryRun      bool    `json:"dryRun,omitempty"`
 }
 
 // ErrorEvent is published when a trade does not go through, so dashboards and
@@ -91,10 +92,17 @@ func main() {
 		_ = godotenv.Load()
 	}
 
+	dryRun := envBool("DRY_RUN", false)
 	privateKeyStr := strings.TrimSpace(os.Getenv("SOLANA_PRIVATE_KEY"))
 	rpcURL := strings.TrimSpace(os.Getenv("SOLANA_RPC_URL"))
-	if privateKeyStr == "" || rpcURL == "" {
-		log.Fatal("❌ Configure SOLANA_PRIVATE_KEY e SOLANA_RPC_URL no .env")
+	if !dryRun && (privateKeyStr == "" || rpcURL == "") {
+		log.Fatal("❌ Configure SOLANA_PRIVATE_KEY e SOLANA_RPC_URL no .env (ou use DRY_RUN=true)")
+	}
+	if dryRun {
+		log.Println("🧪 ==============================================================")
+		log.Println("🧪 DRY_RUN enabled — no transaction will be signed or sent.")
+		log.Println("🧪 Fills are simulated from Jupiter Ultra quotes.")
+		log.Println("🧪 ==============================================================")
 	}
 
 	// canal de sinais
@@ -130,14 +138,21 @@ func main() {
 	}
 	log.Println("✅ Redis conectado e pronto.")
 
-	// Wallet + RPC
-	wallet, err := solana.WalletFromPrivateKeyBase58(privateKeyStr)
-	if err != nil {
-		log.Fatalf("❌ Erro Wallet: %v", err)
+	// Wallet + RPC (opcionais em DRY_RUN)
+	var wallet *solana.Wallet
+	if privateKeyStr != "" && !dryRun {
+		w, err := solana.WalletFromPrivateKeyBase58(privateKeyStr)
+		if err != nil {
+			log.Fatalf("❌ Erro Wallet: %v", err)
+		}
+		wallet = w
+		log.Printf("💰 Carteira ativa: %s", wallet.PublicKey().String())
 	}
-	log.Printf("💰 Carteira ativa: %s", wallet.PublicKey().String())
 
-	rpcClient := rpc.New(rpcURL)
+	var rpcClient *rpc.Client
+	if rpcURL != "" {
+		rpcClient = rpc.New(rpcURL)
+	}
 
 	// Ultra client
 	ultra := NewUltraClient(cfg)
@@ -351,13 +366,17 @@ type UltraOrderResp struct {
 	Error string `json:"error"`
 }
 
+// GetOrder requests an Ultra order. With an empty taker Ultra returns a quote
+// only (no transaction), which is what DRY_RUN uses.
 func (uc *UltraClient) GetOrder(ctx context.Context, cfg Config, taker, inputMint, outputMint, amount string) (UltraOrderResp, error) {
 	u, _ := url.Parse(uc.base + "/ultra/v1/order")
 	q := u.Query()
 	q.Set("inputMint", inputMint)
 	q.Set("outputMint", outputMint)
 	q.Set("amount", amount)
-	q.Set("taker", taker)
+	if taker != "" {
+		q.Set("taker", taker)
+	}
 
 	if cfg.Receiver != "" {
 		q.Set("receiver", cfg.Receiver)
@@ -403,6 +422,9 @@ func (uc *UltraClient) GetOrder(ctx context.Context, cfg Config, taker, inputMin
 	}
 	if out.Error != "" {
 		return UltraOrderResp{}, fmt.Errorf("order error: %s", out.Error)
+	}
+	if taker == "" {
+		return out, nil // quote only
 	}
 	if out.Transaction == "" {
 		return UltraOrderResp{}, errors.New("order retornou transaction vazio")
@@ -506,7 +528,11 @@ func executeUltraTrade(rpcClient *rpc.Client, wallet *solana.Wallet, cfg Config,
 	defer cancelO()
 
 	log.Printf("🧾 Ultra /order (%s) input=%s output=%s amount=%s ...", action, inputMint, outputMint, amount)
-	order, err := ultra.GetOrder(ctxOrder, cfg, wallet.PublicKey().String(), inputMint, outputMint, amount)
+	taker := ""
+	if wallet != nil {
+		taker = wallet.PublicKey().String()
+	}
+	order, err := ultra.GetOrder(ctxOrder, cfg, taker, inputMint, outputMint, amount)
 	if err != nil {
 		log.Printf("❌ Order falhou: %v", err)
 		bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "order", Error: err.Error()})
@@ -524,6 +550,15 @@ func executeUltraTrade(rpcClient *rpc.Client, wallet *solana.Wallet, cfg Config,
 		log.Printf("🛑 Abortando: priceImpact=%.6f > max=%.6f", pi, cfg.MaxPriceImpact)
 		bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "price_impact",
 			Error: fmt.Sprintf("priceImpact %.6f > max %.6f", pi, cfg.MaxPriceImpact)})
+		return
+	}
+
+	// DRY_RUN: para aqui e simula o fill a partir da cotação
+	if wallet == nil {
+		fill := buildDryRunFill(order, action, tokenMint, time.Now())
+		log.Printf("🧪 [DRY] %s simulado em %v | in=%s out=%s usdIn=%.4f usdOut=%.4f",
+			action, time.Since(start), fill.InAmount, fill.OutAmount, fill.InUsdValue, fill.OutUsdValue)
+		bus.Fill(fill)
 		return
 	}
 
@@ -610,4 +645,34 @@ func derefInt(p *int) any {
 		return nil
 	}
 	return *p
+}
+
+// buildDryRunFill turns an Ultra quote into a simulated fill.
+func buildDryRunFill(order UltraOrderResp, action, mint string, now time.Time) FillEvent {
+	short := mint
+	if len(short) > 6 {
+		short = short[:6]
+	}
+	return FillEvent{
+		Action:      action,
+		Mint:        mint,
+		InAmount:    strings.TrimSpace(order.InAmount),
+		OutAmount:   strings.TrimSpace(order.OutAmount),
+		InUsdValue:  order.InUsdValue,
+		OutUsdValue: order.OutUsdValue,
+		Signature:   fmt.Sprintf("DRYRUN-%d-%s", now.Unix(), short),
+		Ts:          now.Unix(),
+		DryRun:      true,
+	}
+}
+
+func envBool(key string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
+	}
 }

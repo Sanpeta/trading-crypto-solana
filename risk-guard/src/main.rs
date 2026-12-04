@@ -172,10 +172,8 @@ fn load_settings() -> Result<Settings> {
     let input_mint = env_string("INPUT_MINT", WSOL_MINT);
     let amount_lamports = env_u64("AMOUNT_LAMPORTS", 1_000_000);
 
+    // Optional: without a taker Ultra returns a plain quote (enough for the checks).
     let taker_pubkey = env_string("RISK_TAKER_PUBKEY", "");
-    if taker_pubkey.is_empty() {
-        return Err(anyhow!("RISK_TAKER_PUBKEY não definido (pubkey que vai comprar)"));
-    }
 
     let mut jup_base = env_string("JUP_BASE", "https://api.jup.ag");
     jup_base = jup_base.trim_end_matches('/').to_string();
@@ -746,10 +744,14 @@ async fn lp_locked_pct_incinerator(rpc: &RpcClient, lp_mint_str: &str) -> Result
 // --------------------- Ultra /order ---------------------
 
 async fn ultra_order(http: &reqwest::Client, s: &Settings, output_mint: &str) -> Result<UltraOrderResp> {
-    let url = format!(
-        "{}/ultra/v1/order?inputMint={}&outputMint={}&amount={}&taker={}",
-        s.jup_base, s.input_mint, output_mint, s.amount_lamports, s.taker_pubkey
+    let mut url = format!(
+        "{}/ultra/v1/order?inputMint={}&outputMint={}&amount={}",
+        s.jup_base, s.input_mint, output_mint, s.amount_lamports
     );
+    if !s.taker_pubkey.is_empty() {
+        url.push_str("&taker=");
+        url.push_str(&s.taker_pubkey);
+    }
 
     let mut req = http.get(url);
     req = req.header("x-api-key", s.jup_api_key.clone());
