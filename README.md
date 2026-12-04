@@ -452,6 +452,7 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `TRAIL_ACTIVATE_PCT` | | `0.10` | Peak needed to arm the trailing stop |
 | `TRAIL_DROP_PCT` | | `0.06` | Drop from peak that triggers the sell |
 | `CHECK_INTERVAL_SECONDS` | | `2` | Mark-to-market interval |
+| `SELL_RETRY_SECONDS` | | `30` | Wait this long for a SELL fill before sending the SELL again |
 </details>
 
 <details>
@@ -513,8 +514,6 @@ Being honest about the current state helps contributors pick what to work on:
 
 - The scanner only watches **Raydium AMM V4 `initialize2`**. Many launches now happen on Pump.fun / PumpSwap,
   Raydium CPMM / LaunchLab and Meteora, which are not covered yet.
-- `position-manager` re-publishes SELL on every tick until the SELL fill arrives (the executor de-duplicates
-  only concurrent requests).
 - The executor trusts the Ultra `/execute` status; it does not re-check the transaction through its own RPC.
 - `REDIS_PASSWORD` is not wired into the Rust services yet (use a `redis://:password@host:port` URL).
 - No automated tests yet.
