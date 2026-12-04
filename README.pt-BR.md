@@ -44,6 +44,7 @@ gigante impossível de auditar. Aqui a proposta é outra:
 | 💧 **Checagem de liquidez** | Cotação real no Jupiter Ultra para o *seu* tamanho de trade → rejeita price impact alto |
 | 📝 **Decisões auditáveis** | Toda decisão (score + motivos + métricas) vai para `trade_decisions` |
 | 🚀 **Execução via Jupiter Ultra** | `/order` → assinatura local → `/execute` (proteção MEV, slippage e priority fee automáticos) |
+| 🧪 **Paper trading** | `DRY_RUN=true` (padrão nos templates): cotações reais, fills simulados, **nada é assinado** |
 | 📈 **Gestão de posição** | Take profit, stop loss, trailing stop e tempo máximo, marcados a mercado a cada N segundos |
 | ♻️ **Estado resistente a crash** | Posições persistidas no Redis (`positions`, `pos:<mint>`) e recarregadas no restart |
 | 🐳 **Sobe com um comando** | `docker compose up` — Redis com healthcheck + 4 serviços |
@@ -118,7 +119,8 @@ Cada mint começa com score `0`. É **aprovado** quando **não há falha grave**
 ## 🚀 Como rodar
 
 **Pré-requisitos:** Docker + Compose v2, um RPC Solana com WebSocket (Helius, Triton, QuickNode…),
-uma [API key da Jupiter](https://portal.jup.ag) e uma carteira **nova e dedicada** com pouco SOL.
+uma [API key da Jupiter](https://portal.jup.ag). A carteira **nova e dedicada** só é necessária para operar de verdade:
+o executor começa em `DRY_RUN=true`.
 
 ```bash
 git clone https://github.com/Sanpeta/trading-crypto-solana.git
@@ -127,7 +129,7 @@ cd trading-crypto-solana
 # cria os .env a partir dos templates (eles são ignorados pelo git — nunca commite)
 cp .env.example .env
 for s in solana-scanner risk-guard solana-executor position-manager; do cp $s/.env.example $s/.env; done
-# preencha os <YOUR_...> em cada */.env
+# preencha as URLs do RPC e a API key da Jupiter em cada */.env
 
 docker compose up -d --build
 docker compose logs -f
@@ -141,17 +143,23 @@ docker exec -it solana-redis redis-cli SUBSCRIBE trade_fills trade_errors  # tra
 docker exec -it solana-redis redis-cli SMEMBERS positions          # posições abertas
 ```
 
-### 🧪 Testar sem gastar dinheiro
+### 🧪 Paper trading (DRY_RUN)
 
-Suba o pipeline **sem** o executor — nada é assinado:
+Com `DRY_RUN=true` no `solana-executor/.env` (o padrão do template), o pipeline inteiro roda de verdade
+(scanner, checagens, cotações Jupiter, TP/SL/trailing), mas o executor **nunca assina nem envia transação**:
+a cotação vira um fill simulado com `"dryRun": true`, e o position-manager acompanha a posição com PnL ao vivo e prefixo `[DRY]`.
+Não precisa de chave privada, carteira nem RPC no executor.
 
 ```bash
-docker compose up -d --build redis scanner risk_guard
-docker exec -it solana-redis redis-cli PUBLISH trade_signal_raw '{"mint":"<QUALQUER_MINT>"}'
+docker exec -it solana-redis redis-cli PUBLISH trade_signal_raw '{"mint":"<QUALQUER_MINT>"}'            # checagem de risco
+docker exec -it solana-redis redis-cli PUBLISH trade_signal '{"action":"BUY","mint":"<QUALQUER_MINT>"}' # compra simulada
 ```
 
+**Para operar de verdade:** crie uma carteira quente dedicada, coloque a chave no `solana-executor/.env`,
+mude para `DRY_RUN=false` e reinicie o executor.
+
 > [!CAUTION]
-> Publicar em `trade_signal` com o executor rodando **cria uma ordem real**.
+> Com `DRY_RUN=false`, toda mensagem em `trade_signal` **cria uma ordem real**.
 
 ## ⚙️ Configuração
 
@@ -183,7 +191,6 @@ Vulnerabilidades: veja [SECURITY.md](SECURITY.md).
 
 ## 🗺 Roadmap
 
-- [ ] Modo `DRY_RUN` / paper trading no executor
 - [ ] Testes unitários do score de risco e das regras de saída
 - [ ] Novos scanners: Pump.fun → PumpSwap, Raydium CPMM, Meteora DLMM
 - [ ] Migrar Pub/Sub para Redis Streams

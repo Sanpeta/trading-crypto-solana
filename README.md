@@ -38,7 +38,7 @@ Detect new pools in real time → run on-chain risk checks → execute through J
 - [Risk engine](#-risk-engine)
 - [Exit strategy](#-exit-strategy)
 - [Quick start](#-quick-start)
-- [Safe testing (no real trades)](#-safe-testing-no-real-trades)
+- [Paper trading (DRY_RUN)](#-paper-trading-dry_run)
 - [Configuration reference](#-configuration-reference)
 - [Running without Docker](#-running-without-docker)
 - [Security](#-security)
@@ -70,6 +70,7 @@ Most Solana trading bots are either closed-source, paid Telegram bots that hold 
 | 💧 **Liquidity check** | Real Jupiter Ultra quote for *your* trade size → rejects high price impact |
 | 📝 **Auditable decisions** | Every decision (score + reasons + metrics) published to `trade_decisions` |
 | 🚀 **Execution via Jupiter Ultra** | `/order` → local signing → `/execute` (MEV protection, auto slippage & priority fees) |
+| 🧪 **Paper trading** | `DRY_RUN=true` (the default in the templates): real quotes, simulated fills, **nothing is signed** |
 | 📈 **Position management** | Take profit, stop loss, trailing stop and max hold time, marked to market every N seconds |
 | ♻️ **Crash-safe state** | Open positions persisted in Redis (`positions`, `pos:<mint>`) and reloaded on restart |
 | 🐳 **One command to run** | `docker compose up` — Redis with healthcheck + 4 services |
@@ -160,7 +161,8 @@ A plain string containing only the mint is also accepted.
   "inUsdValue": 1.92,
   "outUsdValue": 1.90,
   "signature": "<TX_SIGNATURE>",
-  "ts": 1767225601
+  "ts": 1767225601,
+  "dryRun": false
 }
 ```
 </details>
@@ -252,7 +254,7 @@ and sells when the first rule matches:
 - [Docker](https://docs.docker.com/get-docker/) + Docker Compose v2
 - A Solana RPC with WebSocket support (e.g. [Helius](https://helius.dev), Triton, QuickNode — the public RPC is too slow and rate-limited)
 - A [Jupiter API key](https://portal.jup.ag)
-- A **new, dedicated** Solana wallet funded with a small amount of SOL
+- *Only for live trading:* a **new, dedicated** Solana wallet funded with a small amount of SOL
 
 ### 1. Clone
 
@@ -268,7 +270,8 @@ cp .env.example .env
 for s in solana-scanner risk-guard solana-executor position-manager; do cp $s/.env.example $s/.env; done
 ```
 
-Fill in the placeholders (`<YOUR_...>`) in each `*/.env`. These files are git-ignored — **never commit them**.
+Fill in your RPC URLs and Jupiter API key. Everything else has sane defaults, and the executor starts in
+**`DRY_RUN=true`**, so no wallet is needed yet. These files are git-ignored — **never commit them**.
 
 ### 3. Run
 
@@ -292,23 +295,33 @@ docker exec -it solana-redis redis-cli SMEMBERS positions
 
 Stop everything with `docker compose down` (add `-v` to also wipe the Redis volume and the saved positions).
 
-## 🧪 Safe testing (no real trades)
+## 🧪 Paper trading (DRY_RUN)
 
-Run the pipeline **without** the executor, so nothing is ever signed:
+With `DRY_RUN=true` in `solana-executor/.env` (the template default) the whole pipeline runs for real
+(scanner, risk checks, Jupiter quotes, TP/SL/trailing) but the executor **never signs or sends a transaction**:
+
+- BUY/SELL get a real Ultra quote, and the price-impact check still applies.
+- The quote becomes a simulated fill with `"dryRun": true` and a `DRYRUN-…` signature.
+- `position-manager` tracks the position with live PnL and logs it with a `[DRY]` prefix.
+- No private key, no wallet and no RPC are needed by the executor.
+
+You can also push a token through by hand:
 
 ```bash
-docker compose up -d --build redis scanner risk_guard
-docker exec -it solana-redis redis-cli SUBSCRIBE trade_decisions
-```
-
-You can also feed a mint manually to the risk engine:
-
-```bash
+# run the risk checks on any mint
 docker exec -it solana-redis redis-cli PUBLISH trade_signal_raw '{"mint":"<ANY_TOKEN_MINT>"}'
+# simulate a buy
+docker exec -it solana-redis redis-cli PUBLISH trade_signal '{"action":"BUY","mint":"<ANY_TOKEN_MINT>"}'
 ```
+
+### Going live
+
+When you have watched the bot long enough: create a **dedicated hot wallet**, put its key in
+`solana-executor/.env`, set `DRY_RUN=false` and restart the executor. The startup log shows
+`💰 Carteira ativa: <pubkey>` instead of the `🧪 DRY_RUN` banner.
 
 > [!CAUTION]
-> Publishing to `trade_signal` while the executor is running **will place a real order**.
+> With `DRY_RUN=false`, every message on `trade_signal` **places a real order**.
 
 ## ⚙️ Configuration reference
 
@@ -333,7 +346,7 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | Variable | Required | Default | Description |
 |---|:---:|---|---|
 | `SOLANA_RPC_URL` | ✅ | — | HTTP RPC endpoint |
-| `RISK_TAKER_PUBKEY` | ✅ | — | **Public** key of the buying wallet (for the Ultra quote) |
+| `RISK_TAKER_PUBKEY` | | — | **Public** key of the buying wallet (optional; improves the Ultra quote) |
 | `JUP_API_KEY` | | — | Jupiter API key (without it the liquidity check is skipped, −5) |
 | `JUP_BASE` | | `https://api.jup.ag` | Jupiter base URL |
 | `REDIS_ADDR` | | `redis://localhost:6379` | Redis URL |
@@ -360,8 +373,9 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 
 | Variable | Required | Default | Description |
 |---|:---:|---|---|
-| `SOLANA_PRIVATE_KEY` | ✅ | — | Base58 private key of the **hot wallet** |
-| `SOLANA_RPC_URL` | ✅ | — | HTTP RPC endpoint |
+| `DRY_RUN` | | `false` ² | Simulate fills from quotes; never sign or send |
+| `SOLANA_PRIVATE_KEY` | live | — | Base58 private key of the **hot wallet** |
+| `SOLANA_RPC_URL` | live | — | HTTP RPC endpoint |
 | `INPUT_MINT` | ✅ | — | Mint used to buy (WSOL) |
 | `AMOUNT_LAMPORTS` | ✅ | — | Amount spent on each BUY |
 | `JUP_API_KEY` | | — | Jupiter API key |
@@ -379,6 +393,8 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `ULTRA_RECEIVER` / `ULTRA_PAYER` / `ULTRA_CLOSE_AUTHORITY` | | — | Advanced Ultra params |
 | `ULTRA_REFERRAL_ACCOUNT` / `ULTRA_REFERRAL_FEE` | | — | Jupiter referral |
 | `ULTRA_EXCLUDE_ROUTERS` / `ULTRA_EXCLUDE_DEXES` | | — | Routing exclusions |
+
+² `false` when unset, so existing setups keep trading; the `.env.example` template ships with `true`.
 </details>
 
 <details>
@@ -445,7 +461,6 @@ Being honest about the current state helps contributors pick what to work on:
 
 ## 🗺 Roadmap
 
-- [ ] `DRY_RUN` / paper-trading mode in the executor
 - [ ] Unit tests for the risk scoring and exit rules
 - [ ] New scanners: Pump.fun → PumpSwap migrations, Raydium CPMM, Meteora DLMM
 - [ ] Migrate Pub/Sub to Redis Streams (consumer groups, replay, at-least-once)
