@@ -1,20 +1,41 @@
+# One grouped PR per ecosystem per month, minor/patch only.
+# Major upgrades (solana-* 2.x -> 3.x, redis 0.x -> 1.x, ...) need code changes
+# and are tracked as regular issues instead.
 version: 2
 updates:
   - package-ecosystem: gomod
-    directory: /solana-executor
-    schedule: { interval: weekly }
-  - package-ecosystem: gomod
-    directory: /position-manager
-    schedule: { interval: weekly }
+    directories: [/solana-executor, /position-manager]
+    schedule: { interval: monthly }
+    open-pull-requests-limit: 2
+    groups:
+      go-deps:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
   - package-ecosystem: cargo
-    directory: /risk-guard
-    schedule: { interval: weekly }
-  - package-ecosystem: cargo
-    directory: /solana-scanner
-    schedule: { interval: weekly }
+    directories: [/risk-guard, /solana-scanner]
+    schedule: { interval: monthly }
+    open-pull-requests-limit: 2
+    groups:
+      cargo-deps:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Rust images stay pinned to 1.88 until the redis crate upgrade lands.
   - package-ecosystem: docker
-    directories: [/solana-executor, /position-manager, /risk-guard, /solana-scanner]
+    directories: [/solana-executor, /position-manager]
     schedule: { interval: monthly }
+    groups:
+      go-images:
+        patterns: ["*"]

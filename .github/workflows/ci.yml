@@ -52,7 +52,9 @@ jobs:
         working-directory: ${{ matrix.service }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Same toolchain as the Dockerfiles. Newer Rust rejects the current
+      # `redis` crate versions (never-type fallback change).
+      - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ${{ matrix.service }}
