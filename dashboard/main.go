@@ -193,7 +193,7 @@ func main() {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("📊 dashboard on http://localhost%s (read-only)", listen)
+	log.Printf("📊 dashboard listening on %s (read-only)", listen)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}

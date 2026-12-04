@@ -58,3 +58,15 @@ func TestEnvBool(t *testing.T) {
 		t.Error("garbage should fall back to default")
 	}
 }
+
+func TestImpactFraction(t *testing.T) {
+	// real Ultra response shape: priceImpact in percent, priceImpactPct as a fraction string
+	o := UltraOrderResp{PriceImpact: -0.3535, PriceImpactPct: "-0.003535"}
+	if got := o.ImpactFraction(); got < 0.0035349 || got > 0.0035351 {
+		t.Errorf("ImpactFraction = %v, want 0.003535", got)
+	}
+	o.PriceImpactPct = "" // fallback to percent / 100
+	if got := o.ImpactFraction(); got < 0.0035349 || got > 0.0035351 {
+		t.Errorf("fallback ImpactFraction = %v, want 0.003535", got)
+	}
+}
