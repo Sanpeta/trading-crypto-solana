@@ -42,6 +42,49 @@ type FillEvent struct {
 	Ts          int64   `json:"ts"`
 }
 
+// ErrorEvent is published when a trade does not go through, so dashboards and
+// alerts can see it. A failed trade never produces a FillEvent.
+type ErrorEvent struct {
+	Action    string `json:"action"`
+	Mint      string `json:"mint"`
+	Stage     string `json:"stage"` // order | price_impact | sign | execute
+	Status    string `json:"status,omitempty"`
+	Code      *int   `json:"code,omitempty"`
+	Error     string `json:"error"`
+	Signature string `json:"signature,omitempty"`
+	Ts        int64  `json:"ts"`
+}
+
+// Bus groups the Redis channels the executor publishes to.
+type Bus struct {
+	rdb      *redis.Client
+	fillsCh  string
+	errorsCh string
+}
+
+func (b *Bus) publish(ch string, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return b.rdb.Publish(context.Background(), ch, string(data)).Err()
+}
+
+func (b *Bus) Fill(f FillEvent) {
+	if err := b.publish(b.fillsCh, f); err != nil {
+		log.Printf("⚠️ falha ao publicar fill: %v", err)
+		return
+	}
+	log.Printf("📣 fill publicado em '%s': action=%s mint=%s in=%s out=%s", b.fillsCh, f.Action, f.Mint, f.InAmount, f.OutAmount)
+}
+
+func (b *Bus) Error(e ErrorEvent) {
+	e.Ts = time.Now().Unix()
+	if err := b.publish(b.errorsCh, e); err != nil {
+		log.Printf("⚠️ falha ao publicar erro: %v", err)
+	}
+}
+
 func main() {
 	// carrega .env só se existir (evita warning no docker)
 	if _, err := os.Stat(".env"); err == nil {
@@ -69,6 +112,12 @@ func main() {
 		fillsCh = "trade_fills"
 	}
 
+	// canal de erros (trades que não foram executados)
+	errorsCh := strings.TrimSpace(os.Getenv("TRADE_ERRORS_CHANNEL"))
+	if errorsCh == "" {
+		errorsCh = "trade_errors"
+	}
+
 	cfg := mustLoadConfig()
 
 	// Redis
@@ -92,6 +141,7 @@ func main() {
 
 	// Ultra client
 	ultra := NewUltraClient(cfg)
+	bus := &Bus{rdb: rdb, fillsCh: fillsCh, errorsCh: errorsCh}
 
 	// Subscribe
 	pubsub := rdb.Subscribe(ctx, signalCh)
@@ -112,7 +162,7 @@ func main() {
 		}
 
 		log.Printf("\n🚨 SINAL: action=%s mint=%s amount=%s", sig.Action, sig.Mint, sig.Amount)
-		go executeUltraTrade(rpcClient, wallet, cfg, ultra, rdb, fillsCh, sig)
+		go executeUltraTrade(rpcClient, wallet, cfg, ultra, bus, sig)
 	}
 }
 
@@ -412,7 +462,7 @@ func (uc *UltraClient) Execute(ctx context.Context, signedTxB64, requestID strin
 
 var inFlight sync.Map // key -> struct{}
 
-func executeUltraTrade(rpcClient *rpc.Client, wallet *solana.Wallet, cfg Config, ultra *UltraClient, rdb *redis.Client, fillsCh string, sig Signal) {
+func executeUltraTrade(rpcClient *rpc.Client, wallet *solana.Wallet, cfg Config, ultra *UltraClient, bus *Bus, sig Signal) {
 	key := strings.ToUpper(sig.Action) + ":" + sig.Mint
 	if _, loaded := inFlight.LoadOrStore(key, struct{}{}); loaded {
 		log.Printf("⏭️ Ignorando %s (já em execução)", key)
@@ -459,6 +509,7 @@ func executeUltraTrade(rpcClient *rpc.Client, wallet *solana.Wallet, cfg Config,
 	order, err := ultra.GetOrder(ctxOrder, cfg, wallet.PublicKey().String(), inputMint, outputMint, amount)
 	if err != nil {
 		log.Printf("❌ Order falhou: %v", err)
+		bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "order", Error: err.Error()})
 		return
 	}
 
@@ -471,36 +522,16 @@ func executeUltraTrade(rpcClient *rpc.Client, wallet *solana.Wallet, cfg Config,
 
 	if pi > cfg.MaxPriceImpact {
 		log.Printf("🛑 Abortando: priceImpact=%.6f > max=%.6f", pi, cfg.MaxPriceImpact)
+		bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "price_impact",
+			Error: fmt.Sprintf("priceImpact %.6f > max %.6f", pi, cfg.MaxPriceImpact)})
 		return
 	}
 
 	// 2) SIGN
-	txBytes, err := base64.StdEncoding.DecodeString(order.Transaction)
-	if err != nil {
-		log.Printf("❌ Base64 decode tx: %v", err)
-		return
-	}
-
-	tx, err := solana.TransactionFromBytes(txBytes)
-	if err != nil {
-		log.Printf("❌ Parse tx: %v", err)
-		return
-	}
-
-	_, err = tx.Sign(func(key solana.PublicKey) *solana.PrivateKey {
-		if wallet.PublicKey().Equals(key) {
-			return &wallet.PrivateKey
-		}
-		return nil
-	})
+	signedB64, err := signOrderTx(wallet, order.Transaction)
 	if err != nil {
 		log.Printf("❌ Assinatura: %v", err)
-		return
-	}
-
-	signedB64, err := tx.ToBase64()
-	if err != nil {
-		log.Printf("❌ tx.ToBase64(): %v", err)
+		bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "sign", Error: err.Error()})
 		return
 	}
 
@@ -512,6 +543,18 @@ func executeUltraTrade(rpcClient *rpc.Client, wallet *solana.Wallet, cfg Config,
 	execOut, err := ultra.Execute(ctxExec, signedB64, order.RequestID)
 	if err != nil {
 		log.Printf("❌ Execute falhou: %v", err)
+		bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "execute", Error: err.Error()})
+		return
+	}
+
+	// Ultra devolve signature mesmo quando o swap falha: só "Success" vira fill.
+	if !execOut.Succeeded() {
+		log.Printf("❌ Swap falhou on-chain | status=%s code=%v error=%s | https://solscan.io/tx/%s",
+			execOut.Status, derefInt(execOut.Code), execOut.Error, execOut.Signature)
+		bus.Error(ErrorEvent{
+			Action: action, Mint: tokenMint, Stage: "execute",
+			Status: execOut.Status, Code: execOut.Code, Error: execOut.Error, Signature: execOut.Signature,
+		})
 		return
 	}
 
@@ -520,7 +563,7 @@ func executeUltraTrade(rpcClient *rpc.Client, wallet *solana.Wallet, cfg Config,
 
 	// 4) Publica fill no Redis (para o position-manager)
 	// Mint da posição = tokenMint (tanto BUY quanto SELL)
-	fill := FillEvent{
+	bus.Fill(FillEvent{
 		Action:      action,
 		Mint:        tokenMint,
 		InAmount:    strings.TrimSpace(execOut.InputAmountResult),
@@ -529,15 +572,42 @@ func executeUltraTrade(rpcClient *rpc.Client, wallet *solana.Wallet, cfg Config,
 		OutUsdValue: order.OutUsdValue,
 		Signature:   execOut.Signature,
 		Ts:          time.Now().Unix(),
-	}
+	})
 
-	b, _ := json.Marshal(fill)
-	if err := rdb.Publish(context.Background(), fillsCh, string(b)).Err(); err != nil {
-		log.Printf("⚠️ falha ao publicar fill: %v", err)
-	} else {
-		log.Printf("📣 fill publicado em '%s': action=%s mint=%s in=%s out=%s", fillsCh, fill.Action, fill.Mint, fill.InAmount, fill.OutAmount)
-	}
+	// (Opcional) confirmação on-chain via RPC
+	_ = rpcClient
+}
 
-	// (Opcional) confirmação on-chain via RPC — você já tinha funções, mas pode manter/retirar
-	_ = rpcClient // se você quiser, reintroduz seu confirmAndReport aqui
+// signOrderTx decodes the base64 transaction returned by Ultra /order, signs it
+// with the wallet and returns it base64-encoded for /execute.
+func signOrderTx(wallet *solana.Wallet, txB64 string) (string, error) {
+	txBytes, err := base64.StdEncoding.DecodeString(txB64)
+	if err != nil {
+		return "", fmt.Errorf("base64 decode tx: %w", err)
+	}
+	tx, err := solana.TransactionFromBytes(txBytes)
+	if err != nil {
+		return "", fmt.Errorf("parse tx: %w", err)
+	}
+	if _, err := tx.Sign(func(key solana.PublicKey) *solana.PrivateKey {
+		if wallet.PublicKey().Equals(key) {
+			return &wallet.PrivateKey
+		}
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	return tx.ToBase64()
+}
+
+// Succeeded reports whether Ultra confirmed the swap.
+func (r UltraExecuteResp) Succeeded() bool {
+	return strings.EqualFold(strings.TrimSpace(r.Status), "Success")
+}
+
+func derefInt(p *int) any {
+	if p == nil {
+		return nil
+	}
+	return *p
 }
