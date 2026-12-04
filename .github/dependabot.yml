@@ -31,6 +31,9 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+    # Its ref is a Rust version, not an action version; the toolchain is pinned via `with:`.
+    ignore:
+      - dependency-name: dtolnay/rust-toolchain
 
   # Rust images stay pinned to 1.88 until the redis crate upgrade lands.
   - package-ecosystem: docker
