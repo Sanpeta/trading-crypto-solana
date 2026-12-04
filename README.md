@@ -505,16 +505,12 @@ Being honest about the current state helps contributors pick what to work on:
 
 ## 🗺 Roadmap
 
-- [ ] Unit tests for the risk scoring and exit rules
-- [ ] New scanners: Pump.fun → PumpSwap migrations, Raydium CPMM, Meteora DLMM
-- [ ] Migrate Pub/Sub to Redis Streams (consumer groups, replay, at-least-once)
-- [ ] Prometheus metrics
-- [ ] Telegram bot: decision reports + manual "buy anyway" override
-- [ ] Per-user profiles & channel namespaces (`trade_signal:<userId>`)
-- [ ] Backtesting from historical pool launches
-- [ ] Structured JSON logging and English log messages
+The plan from here: a self-custodial, open-core platform with more launch sources (Pump.fun, PumpSwap,
+Meteora), a full Token Intel report, YAML strategy profiles, measured paper trading, Telegram alerts with
+one-tap actions, a web app, and SDKs for strategy plugins.
 
-Want one of these? Open an issue and say you are on it 🙌
+**→ Full plan in [ROADMAP.md](ROADMAP.md)**, tracked as [milestones](https://github.com/Sanpeta/trading-crypto-solana/milestones).
+Want to help? Pick a `good first issue` and comment that you are on it 🙌
 
 ## 📁 Project structure
 

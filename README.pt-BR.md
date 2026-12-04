@@ -198,13 +198,11 @@ Vulnerabilidades: veja [SECURITY.md](SECURITY.md).
 
 ## 🗺 Roadmap
 
-- [ ] Testes unitários do score de risco e das regras de saída
-- [ ] Novos scanners: Pump.fun → PumpSwap, Raydium CPMM, Meteora DLMM
-- [ ] Migrar Pub/Sub para Redis Streams
-- [ ] Métricas Prometheus
-- [ ] Bot Telegram com relatório e "comprar mesmo assim"
-- [ ] Perfis por usuário e namespaces de canais
-- [ ] Backtesting com lançamentos históricos
+Próximos passos: plataforma open-core e self-custodial, com mais fontes de lançamento (Pump.fun, PumpSwap,
+Meteora), relatório Token Intel completo, perfis de estratégia em YAML, paper trading medido, alertas no
+Telegram com ações em um toque, web app e SDKs para plugins de estratégia.
+
+**→ Plano completo no [ROADMAP.md](ROADMAP.md)**, acompanhado pelos [milestones](https://github.com/Sanpeta/trading-crypto-solana/milestones).
 
 ## 🤝 Contribuindo
 
