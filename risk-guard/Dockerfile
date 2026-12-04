@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.88 AS builder
+FROM rust:1.99 AS builder
 
 WORKDIR /app/risk-guard
 COPY risk-guard/ ./
