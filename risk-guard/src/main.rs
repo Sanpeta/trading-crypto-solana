@@ -1,8 +1,8 @@
+mod streams;
+
 use anyhow::{anyhow, Context, Result};
 use dotenvy::dotenv;
-use futures_util::StreamExt;
 use log::{error, info, warn};
-use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use solana_client::{
     nonblocking::rpc_client::RpcClient,
@@ -147,6 +147,37 @@ fn redact_url(url: &str) -> String {
     }
 }
 
+/// Removes API keys from text before it is logged. RPC providers put the key
+/// in the URL query (`?api-key=...`) and HTTP client errors echo the full URL.
+fn scrub_secrets(text: &str) -> String {
+    const MARKERS: [&str; 4] = ["api-key=", "api_key=", "apikey=", "token="];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'outer: while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let hit = MARKERS
+            .iter()
+            .filter_map(|m| lower.find(m).map(|i| (i, m.len())))
+            .min_by_key(|(i, _)| *i);
+        match hit {
+            Some((i, len)) => {
+                out.push_str(&rest[..i + len]);
+                out.push_str("<redacted>");
+                let after = &rest[i + len..];
+                let end = after
+                    .find(|c: char| matches!(c, '&' | ')' | ' ' | '"' | '\'' | '\n' | ';' | ','))
+                    .unwrap_or(after.len());
+                rest = &after[end..];
+            }
+            None => {
+                out.push_str(rest);
+                break 'outer;
+            }
+        }
+    }
+    out
+}
+
 fn parse_excluded_owners(extra: &str) -> Result<HashSet<Pubkey>> {
     DEFAULT_EXCLUDED_HOLDER_OWNERS
         .iter()
@@ -263,48 +294,64 @@ async fn main() -> Result<()> {
         .build()
         .context("reqwest build")?;
 
-    // Redis: 1 conn pubsub + 1 conn multiplex para publish
+    // Redis: one connection for the blocking XREADGROUP, one for publish/ack
+    // (a blocking read would otherwise delay every publish behind it).
     let rclient = redis::Client::open(s.redis_url.clone())?;
-    let mut pubsub_conn = rclient.get_async_connection().await?;
-    let mut pubsub = pubsub_conn.into_pubsub();
-    pubsub.subscribe(s.ch_raw.clone()).await?;
+    let mut read_conn = rclient.get_multiplexed_async_connection().await?;
+    let pub_conn = rclient.get_multiplexed_async_connection().await?;
+    let bus = streams::StreamCfg::from_env();
 
-    let mut pub_conn = rclient.get_multiplexed_async_connection().await?;
+    const GROUP: &str = "risk-guard";
+    let consumer = streams::consumer_name();
+    streams::ensure_group(&mut read_conn, &s.ch_raw, GROUP).await?;
+    info!("📥 stream={} group={GROUP} consumer={consumer}", s.ch_raw);
 
     // cooldown map (mint -> last_processed)
     let cooldown = Arc::new(tokio::sync::Mutex::new(HashMap::<String, Instant>::new()));
 
-    let mut stream = pubsub.on_message();
-    while let Some(msg) = stream.next().await {
-        let payload: String = match msg.get_payload() {
-            Ok(v) => v,
+    // own pending messages first (cursor = last pending id seen, starting at
+    // "0"), then new ones (">"). Advancing the cursor matters: acks happen in
+    // spawned tasks, so re-reading from "0" would deliver the same pending
+    // message again before it is acked.
+    let mut cursor = String::from("0");
+    loop {
+        let batch = match streams::read_group(&mut read_conn, &s.ch_raw, GROUP, &consumer, &cursor, 5_000).await {
+            Ok(b) => b,
             Err(e) => {
-                error!("payload inválido: {e}");
+                error!("XREADGROUP {}: {} (retrying)", s.ch_raw, scrub_secrets(&e.to_string()));
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
         };
+        cursor = streams::next_cursor(&cursor, &batch);
 
-        let rpc = rpc.clone();
-        let http = http.clone();
-        let s = s.clone();
-        let cooldown = cooldown.clone();
-        let mut pub_conn_cloned = pub_conn.clone();
+        for (id, payload) in batch {
+            let rpc = rpc.clone();
+            let http = http.clone();
+            let s = s.clone();
+            let bus = bus.clone();
+            let cooldown = cooldown.clone();
+            let mut con = pub_conn.clone();
 
-        tokio::spawn(async move {
-            if let Err(e) = handle_one(payload, rpc, http, s, cooldown, &mut pub_conn_cloned).await {
-                error!("handle_one erro: {e:?}");
-            }
-        });
+            tokio::spawn(async move {
+                if let Err(e) = handle_one(payload, rpc, http, &s, &bus, cooldown, &mut con).await {
+                    error!("handle_one erro: {}", scrub_secrets(&format!("{e:?}")));
+                }
+                // ack after handling: a crash mid-analysis re-delivers the mint
+                if let Err(e) = streams::ack(&mut con, &s.ch_raw, GROUP, &id).await {
+                    error!("XACK {id}: {e}");
+                }
+            });
+        }
     }
-
-    Ok(())
 }
 
 async fn handle_one(
     payload: String,
     rpc: Arc<RpcClient>,
     http: reqwest::Client,
-    s: Settings,
+    s: &Settings,
+    bus: &streams::StreamCfg,
     cooldown: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
     pub_conn: &mut redis::aio::MultiplexedConnection,
 ) -> Result<()> {
@@ -336,16 +383,16 @@ async fn handle_one(
 
     // publica decisão detalhada (log/auditoria)
     let decision_json = serde_json::to_string(&decision)?;
-    let _: () = pub_conn.publish(s.ch_decisions.clone(), decision_json).await?;
+    streams::publish(pub_conn, bus, &s.ch_decisions, &decision_json).await?;
 
     if decision.pass {
         info!("✅ PASS {} | score={} | reasons={:?}", decision.mint, decision.score, decision.reasons);
         // executor espera só o mint no trade_signal
-        let _: () = pub_conn.publish(s.ch_pass.clone(), decision.mint.clone()).await?;
+        streams::publish(pub_conn, bus, &s.ch_pass, &decision.mint).await?;
     } else {
         warn!("❌ REJECT {} | score={} | reasons={:?}", decision.mint, decision.score, decision.reasons);
         let reject_json = serde_json::to_string(&decision)?;
-        let _: () = pub_conn.publish(s.ch_reject.clone(), reject_json).await?;
+        streams::publish(pub_conn, bus, &s.ch_reject, &reject_json).await?;
     }
 
     Ok(())
@@ -861,6 +908,17 @@ mod tests {
         .unwrap();
         assert!(is_insufficient_funds(&u));
         assert!((impact_fraction(&u).unwrap() - 0.0018).abs() < 1e-12);
+    }
+
+    #[test]
+    fn secrets_are_scrubbed_from_logs() {
+        let e = "error sending request for url (https://mainnet.helius-rpc.com/?api-key=abc-123-def): timed out";
+        assert_eq!(
+            scrub_secrets(e),
+            "error sending request for url (https://mainnet.helius-rpc.com/?api-key=<redacted>): timed out"
+        );
+        assert_eq!(scrub_secrets("x?token=s3cr3t&y=1"), "x?token=<redacted>&y=1");
+        assert_eq!(scrub_secrets("nothing here"), "nothing here");
     }
 
     #[test]

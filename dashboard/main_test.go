@@ -58,3 +58,20 @@ func TestPositionFromHash(t *testing.T) {
 		t.Fatalf("lastUsd should be nil when missing")
 	}
 }
+
+func TestIDLess(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{"1-0", "2-0", true},
+		{"2-0", "1-0", false},
+		{"5-1", "5-10", true}, // numeric, not lexicographic
+		{"10-0", "9-0", false},
+	}
+	for _, c := range cases {
+		if got := idLess(c.a, c.b); got != c.want {
+			t.Errorf("idLess(%s,%s)=%v", c.a, c.b, got)
+		}
+	}
+}

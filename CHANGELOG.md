@@ -6,6 +6,21 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- **Redis Streams** replace Pub/Sub between services (#32): one consumer group
+  per service, acknowledgement after processing, pending messages re-delivered
+  after a crash. Messages are still mirrored to Pub/Sub (`PUBSUB_MIRROR`).
+  Inject by hand with `XADD <stream> '*' data '<json>'`.
+- The dashboard replays recent history from the streams after a restart.
+
+### Added
+- `MAX_SIGNAL_AGE_SECONDS` (executor, default 30): stale trade signals are
+  never executed after downtime; they go to `trade_errors` with `stage: "stale"`.
+
+### Security
+- API keys are scrubbed from risk-guard and scanner error logs (RPC client
+  errors used to print the full RPC URL, including the key).
+
 ## [0.1.0] - 2026-12-04
 
 First public release.

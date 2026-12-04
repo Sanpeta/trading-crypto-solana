@@ -58,7 +58,7 @@ type ErrorEvent struct {
 
 // Bus groups the Redis channels the executor publishes to.
 type Bus struct {
-	rdb      *redis.Client
+	streams  *Streams
 	fillsCh  string
 	errorsCh string
 }
@@ -68,7 +68,7 @@ func (b *Bus) publish(ch string, v any) error {
 	if err != nil {
 		return err
 	}
-	return b.rdb.Publish(context.Background(), ch, string(data)).Err()
+	return b.streams.Publish(context.Background(), ch, string(data))
 }
 
 func (b *Bus) Fill(f FillEvent) {
@@ -156,29 +156,44 @@ func main() {
 
 	// Ultra client
 	ultra := NewUltraClient(cfg)
-	bus := &Bus{rdb: rdb, fillsCh: fillsCh, errorsCh: errorsCh}
+	streams := NewStreams(rdb)
+	bus := &Bus{streams: streams, fillsCh: fillsCh, errorsCh: errorsCh}
 
-	// Subscribe
-	pubsub := rdb.Subscribe(ctx, signalCh)
-	defer pubsub.Close()
+	// Signals older than this are dropped: after a restart we never replay a
+	// stale BUY at a price nobody approved.
+	maxAge := time.Duration(envInt("MAX_SIGNAL_AGE_SECONDS", 30)) * time.Second
 
-	ch := pubsub.Channel()
 	log.Printf("🔫 Executor armado! Aguardando sinal em '%s'...", signalCh)
-
-	for msg := range ch {
-		payload := strings.TrimSpace(msg.Payload)
-		if payload == "" {
-			continue
+	err := streams.Consume(ctx, signalCh, "executor", func(m StreamMsg) {
+		if stale(m, maxAge, time.Now()) {
+			log.Printf("⏭️ sinal antigo ignorado (%s, %v): %s", m.ID, m.Age(time.Now()).Round(time.Second), m.Payload)
+			bus.Error(ErrorEvent{Stage: "stale", Error: "signal older than MAX_SIGNAL_AGE_SECONDS: " + m.Payload})
+			return
 		}
-
+		payload := strings.TrimSpace(m.Payload)
+		if payload == "" {
+			return
+		}
 		sig := parseSignal(payload)
 		if sig.Mint == "" {
-			continue
+			return
 		}
-
 		log.Printf("\n🚨 SINAL: action=%s mint=%s amount=%s", sig.Action, sig.Mint, sig.Amount)
 		go executeUltraTrade(rpcClient, wallet, cfg, ultra, bus, sig)
+	})
+	log.Fatalf("❌ consumer parou: %v", err)
+}
+
+// stale reports whether a signal is older than maxAge (0 disables the check).
+func stale(m StreamMsg, maxAge time.Duration, now time.Time) bool {
+	return maxAge > 0 && m.Age(now) > maxAge
+}
+
+func envInt(key string, def int) int {
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil {
+		return v
 	}
+	return def
 }
 
 func parseSignal(payload string) Signal {

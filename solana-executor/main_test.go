@@ -70,3 +70,33 @@ func TestImpactFraction(t *testing.T) {
 		t.Errorf("fallback ImpactFraction = %v, want 0.003535", got)
 	}
 }
+
+func TestStaleSignals(t *testing.T) {
+	now := time.UnixMilli(1_700_000_100_000)
+	fresh := StreamMsg{ID: "1700000095000-0"} // 5s old
+	old := StreamMsg{ID: "1700000000000-3"}   // 100s old
+	if stale(fresh, 30*time.Second, now) {
+		t.Error("fresh signal marked stale")
+	}
+	if !stale(old, 30*time.Second, now) {
+		t.Error("old signal not marked stale")
+	}
+	if stale(old, 0, now) {
+		t.Error("maxAge=0 must disable the check")
+	}
+	if got := old.Age(now); got != 100*time.Second {
+		t.Errorf("Age = %v", got)
+	}
+}
+
+func TestNextCursor(t *testing.T) {
+	if got := nextCursor("0", "5-1"); got != "5-1" {
+		t.Errorf("got %q", got)
+	}
+	if got := nextCursor("5-1", ""); got != ">" {
+		t.Errorf("drained pending should switch to >, got %q", got)
+	}
+	if got := nextCursor(">", "9-0"); got != ">" {
+		t.Errorf("got %q", got)
+	}
+}
