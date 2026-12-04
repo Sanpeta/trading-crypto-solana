@@ -14,6 +14,8 @@ Detecta pools novos em tempo real → aplica checagens de risco on-chain → exe
 
 </div>
 
+<p align="center"><img src="docs/assets/dashboard.png" alt="Live dashboard: open positions with PnL, risk decisions and trades" width="900"></p>
+
 ---
 
 > [!WARNING]
@@ -46,6 +48,7 @@ gigante impossível de auditar. Aqui a proposta é outra:
 | 🚀 **Execução via Jupiter Ultra** | `/order` → assinatura local → `/execute` (proteção MEV, slippage e priority fee automáticos) |
 | 🧪 **Paper trading** | `DRY_RUN=true` (padrão nos templates): cotações reais, fills simulados, **nada é assinado** |
 | 📈 **Gestão de posição** | Take profit, stop loss, trailing stop e tempo máximo, marcados a mercado a cada N segundos |
+| 📊 **Dashboard ao vivo** | Interface web só-leitura em `localhost:8080`: posições com PnL ao vivo, decisões de risco e trades via SSE |
 | ♻️ **Estado resistente a crash** | Posições persistidas no Redis (`positions`, `pos:<mint>`) e recarregadas no restart |
 | 🐳 **Sobe com um comando** | `docker compose up` — Redis com healthcheck + 4 serviços |
 
@@ -85,6 +88,7 @@ flowchart LR
 | `risk-guard` | Rust | `trade_signal_raw` | `trade_signal`, `trade_reject`, `trade_decisions` | ❌ |
 | `solana-executor` | Go | `trade_signal` | `trade_fills`, `trade_errors` | ✅ **só ele** |
 | `position-manager` | Go | `trade_fills` | `trade_signal` (SELL) | ❌ |
+| `dashboard` | Go | `trade_decisions`, `trade_fills`, `trade_errors`, `pos:*` | web em `127.0.0.1:8080` | ❌ |
 
 Os formatos JSON de cada canal estão em [Message contracts](README.md#-message-contracts-redis).
 
@@ -128,14 +132,15 @@ cd trading-crypto-solana
 
 # cria os .env a partir dos templates (eles são ignorados pelo git — nunca commite)
 cp .env.example .env
-for s in solana-scanner risk-guard solana-executor position-manager; do cp $s/.env.example $s/.env; done
+for s in solana-scanner risk-guard solana-executor position-manager dashboard; do cp $s/.env.example $s/.env; done
 # preencha as URLs do RPC e a API key da Jupiter em cada */.env
 
 docker compose up -d --build
 docker compose logs -f
 ```
 
-Acompanhando:
+Acompanhe pelo dashboard em **http://localhost:8080** (para ver sem mainnet:
+`docker compose up -d redis dashboard && scripts/demo-events.sh --seed-positions`). Ou direto no Redis:
 
 ```bash
 docker exec -it solana-redis redis-cli SUBSCRIBE trade_decisions   # decisões de risco
@@ -194,7 +199,7 @@ Vulnerabilidades: veja [SECURITY.md](SECURITY.md).
 - [ ] Testes unitários do score de risco e das regras de saída
 - [ ] Novos scanners: Pump.fun → PumpSwap, Raydium CPMM, Meteora DLMM
 - [ ] Migrar Pub/Sub para Redis Streams
-- [ ] Métricas Prometheus + dashboard Grafana
+- [ ] Métricas Prometheus
 - [ ] Bot Telegram com relatório e "comprar mesmo assim"
 - [ ] Perfis por usuário e namespaces de canais
 - [ ] Backtesting com lançamentos históricos
