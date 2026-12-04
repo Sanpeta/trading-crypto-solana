@@ -162,7 +162,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	go consume(ctx, rdb, channels, hub)
+	go consume(ctx, rdb, channels, hub, int64(getEnvInt("EVENT_BUFFER", 200)))
 	go pollPositions(ctx, rdb, hub, poll)
 
 	mux := http.NewServeMux()
@@ -199,18 +199,86 @@ func main() {
 	}
 }
 
-func consume(ctx context.Context, rdb *redis.Client, channels map[string]string, hub *Hub) {
+// consume replays recent history from each stream (so a restarted dashboard
+// still shows what happened) and then follows the streams with XREAD. It is a
+// pure observer: no consumer group, nothing is acknowledged or removed.
+func consume(ctx context.Context, rdb *redis.Client, channels map[string]string, hub *Hub, history int64) {
 	names := make([]string, 0, len(channels))
 	for ch := range channels {
 		names = append(names, ch)
 	}
-	sub := rdb.Subscribe(ctx, names...)
-	defer sub.Close()
-	log.Printf("👂 listening on %v", names)
+	sort.Strings(names)
 
-	for msg := range sub.Channel() {
-		hub.Add(toEvent(channels[msg.Channel], msg.Payload, time.Now()))
+	last := map[string]string{}
+	var backlog []redis.XMessage
+	for _, ch := range names {
+		last[ch] = "$"
+		msgs, err := rdb.XRevRangeN(ctx, ch, "+", "-", history).Result()
+		if err != nil {
+			continue
+		}
+		if len(msgs) > 0 {
+			last[ch] = msgs[0].ID
+		}
+		for _, m := range msgs {
+			m.Values["_stream"] = ch
+			backlog = append(backlog, m)
+		}
 	}
+	sort.Slice(backlog, func(i, j int) bool { return idLess(backlog[i].ID, backlog[j].ID) })
+	for _, m := range backlog {
+		ch, _ := m.Values["_stream"].(string)
+		hub.Add(fromStream(channels[ch], m))
+	}
+	log.Printf("👂 following %v (replayed %d events)", names, len(backlog))
+
+	for ctx.Err() == nil {
+		args := make([]string, 0, 2*len(names))
+		args = append(args, names...)
+		for _, ch := range names {
+			args = append(args, last[ch])
+		}
+		res, err := rdb.XRead(ctx, &redis.XReadArgs{Streams: args, Block: 5 * time.Second, Count: 100}).Result()
+		if err != nil {
+			if err != redis.Nil && ctx.Err() == nil {
+				log.Printf("⚠️ XREAD: %v", err)
+				time.Sleep(time.Second)
+			}
+			continue
+		}
+		for _, st := range res {
+			for _, m := range st.Messages {
+				last[st.Stream] = m.ID
+				hub.Add(fromStream(channels[st.Stream], m))
+			}
+		}
+	}
+}
+
+// fromStream builds a feed event; Ts comes from the stream ID (add time).
+func fromStream(kind string, m redis.XMessage) Event {
+	payload, _ := m.Values["data"].(string)
+	return toEvent(kind, payload, StreamMsg{ID: m.ID}.AddedAt())
+}
+
+// idLess orders stream IDs ("ms-seq") chronologically.
+func idLess(a, b string) bool {
+	am, as := splitID(a)
+	bm, bs := splitID(b)
+	if am != bm {
+		return am < bm
+	}
+	return as < bs
+}
+
+func splitID(id string) (int64, int64) {
+	p := strings.SplitN(id, "-", 2)
+	ms, _ := strconv.ParseInt(p[0], 10, 64)
+	var seq int64
+	if len(p) == 2 {
+		seq, _ = strconv.ParseInt(p[1], 10, 64)
+	}
+	return ms, seq
 }
 
 // toEvent wraps a channel payload. Non-JSON payloads become JSON strings.

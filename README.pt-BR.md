@@ -74,6 +74,10 @@ flowchart LR
     P <-- cotações --> JUP
 ```
 
+Os serviços conversam por **Redis Streams** com consumer groups: mensagem publicada com um serviço fora do ar
+(ou que caiu no meio do processamento) é entregue quando ele volta. Tudo também é espelhado em Pub/Sub, então
+`redis-cli SUBSCRIBE` continua funcionando. O executor ignora sinais com mais de `MAX_SIGNAL_AGE_SECONDS` (30s).
+
 **Ciclo de vida de um trade**
 
 1. O `solana-scanner` vê um log `initialize2` da Raydium → busca a transação → publica o mint novo em `trade_signal_raw`.
@@ -158,8 +162,8 @@ a cotação vira um fill simulado com `"dryRun": true`, e o position-manager aco
 Não precisa de chave privada, carteira nem RPC no executor.
 
 ```bash
-docker exec -it solana-redis redis-cli PUBLISH trade_signal_raw '{"mint":"<QUALQUER_MINT>"}'            # checagem de risco
-docker exec -it solana-redis redis-cli PUBLISH trade_signal '{"action":"BUY","mint":"<QUALQUER_MINT>"}' # compra simulada
+docker exec -it solana-redis redis-cli XADD trade_signal_raw '*' data '{"mint":"<QUALQUER_MINT>"}'            # checagem de risco
+docker exec -it solana-redis redis-cli XADD trade_signal '*' data '{"action":"BUY","mint":"<QUALQUER_MINT>"}' # compra simulada
 ```
 
 **Para operar de verdade:** crie uma carteira quente dedicada, coloque a chave no `solana-executor/.env`,
@@ -190,7 +194,6 @@ Vulnerabilidades: veja [SECURITY.md](SECURITY.md).
 ## 🚧 Limitações conhecidas
 
 - O scanner só observa **Raydium AMM V4 `initialize2`**; Pump.fun/PumpSwap, Raydium CPMM/LaunchLab e Meteora ainda não.
-- Redis **Pub/Sub não tem garantia de entrega**: mensagem publicada com o consumidor fora do ar se perde.
 - O `position-manager` republica o SELL a cada tick até chegar o fill.
 - O executor confia no status do `/execute` do Ultra; não reconfere a transação pelo próprio RPC.
 - `REDIS_PASSWORD` ainda não está ligado nos serviços Rust (use `redis://:senha@host:porta`).

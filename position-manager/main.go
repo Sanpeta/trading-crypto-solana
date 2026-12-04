@@ -130,32 +130,32 @@ func main() {
 
 	loadPositions(ctx, rdb, positions, &mu)
 
-	// Escuta fills do executor: cria posição no BUY, remove no SELL
-	go func() {
-		sub := rdb.Subscribe(ctx, fillsCh)
-		defer sub.Close()
+	streams := NewStreams(rdb)
 
-		for msg := range sub.Channel() {
+	// Escuta fills do executor: cria posição no BUY, remove no SELL.
+	// Consumer group: um fill recebido durante um restart não se perde.
+	go func() {
+		err := streams.Consume(ctx, fillsCh, "position-manager", func(m StreamMsg) {
 			var fill FillEvent
-			if err := json.Unmarshal([]byte(msg.Payload), &fill); err != nil {
-				continue
+			if err := json.Unmarshal([]byte(m.Payload), &fill); err != nil {
+				return
 			}
 			act := strings.ToUpper(strings.TrimSpace(fill.Action))
 			mint := strings.TrimSpace(fill.Mint)
 			if mint == "" {
-				continue
+				return
 			}
 
 			if act == "BUY" {
 				// amount do token comprado normalmente vem em OutAmount
 				amt := strings.TrimSpace(fill.OutAmount)
 				if amt == "" {
-					continue
+					return
 				}
 				entryUsd := fill.InUsdValue
 				if entryUsd <= 0 {
 					// sem USD não dá pra calcular pnl; ignora
-					continue
+					return
 				}
 
 				pos := &Position{
@@ -172,7 +172,7 @@ func main() {
 
 				persistPosition(ctx, rdb, pos)
 				log.Printf("📌 %sNOVA POSIÇÃO: %s amount=%s entryUsd=%.4f sig=%s", pos.tag(), mint, amt, entryUsd, shortSig(fill.Signature))
-				continue
+				return
 			}
 
 			if act == "SELL" {
@@ -184,9 +184,10 @@ func main() {
 					removePosition(ctx, rdb, &mu, positions, mint)
 					log.Printf("🏁 %sPOSIÇÃO ENCERRADA: %s (sig=%s)", dryTag(fill.DryRun), mint, shortSig(fill.Signature))
 				}
-				continue
+				return
 			}
-		}
+		})
+		log.Fatalf("❌ consumer de fills parou: %v", err)
 	}()
 
 	ticker := time.NewTicker(time.Duration(interval) * time.Second)
@@ -211,7 +212,7 @@ func main() {
 			age := int(time.Now().Unix() - pos.EntryTs)
 			if maxHold > 0 && age >= maxHold {
 				log.Printf("⏳ %sMAX HOLD (%ds) -> SELL %s", pos.tag(), age, mint)
-				trySell(ctx, rdb, signalCh, pos)
+				trySell(ctx, streams, signalCh, pos)
 				// não remove imediatamente; espera fill SELL confirmar
 				continue
 			}
@@ -236,17 +237,17 @@ func main() {
 
 			if pnlPct <= -math.Abs(sl) {
 				log.Printf("🛑 %sSTOP LOSS pnl=%.2f%% -> SELL %s", pos.tag(), pnlPct*100, mint)
-				trySell(ctx, rdb, signalCh, pos)
+				trySell(ctx, streams, signalCh, pos)
 				continue
 			}
 			if pnlPct >= math.Abs(tp) {
 				log.Printf("✅ %sTAKE PROFIT pnl=%.2f%% -> SELL %s", pos.tag(), pnlPct*100, mint)
-				trySell(ctx, rdb, signalCh, pos)
+				trySell(ctx, streams, signalCh, pos)
 				continue
 			}
 			if pos.PeakPnlPct >= math.Abs(trailOn) && (pos.PeakPnlPct-pnlPct) >= math.Abs(trailDrop) {
 				log.Printf("📉 %sTRAILING STOP peak=%.2f%% now=%.2f%% -> SELL %s", pos.tag(), pos.PeakPnlPct*100, pnlPct*100, mint)
-				trySell(ctx, rdb, signalCh, pos)
+				trySell(ctx, streams, signalCh, pos)
 				continue
 			}
 		}
@@ -303,10 +304,12 @@ func urlQueryEscape(s string) string {
 	return r.Replace(s)
 }
 
-func trySell(ctx context.Context, rdb *redis.Client, ch string, pos *Position) {
+func trySell(ctx context.Context, streams *Streams, ch string, pos *Position) {
 	s := Signal{Action: "SELL", Mint: pos.Mint, Amount: pos.Amount}
 	b, _ := json.Marshal(s)
-	_ = rdb.Publish(ctx, ch, string(b)).Err()
+	if err := streams.Publish(ctx, ch, string(b)); err != nil {
+		log.Printf("⚠️ falha ao publicar SELL: %v", err)
+	}
 }
 
 func persistPosition(ctx context.Context, rdb *redis.Client, p *Position) {

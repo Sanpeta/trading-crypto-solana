@@ -108,7 +108,13 @@ flowchart LR
     R <-- account data --> RPC
 ```
 
-All arrows between services are **Redis Pub/Sub channels**. Redis is the only shared dependency.
+All arrows between services are **Redis Streams** with one consumer group per service: a message published
+while a service is down (or crashes mid-processing) is delivered when it comes back. Every message is also
+mirrored to a Pub/Sub channel of the same name, so `redis-cli SUBSCRIBE` keeps working. Redis is the only shared
+dependency.
+
+To inject a message by hand: `XADD <stream> '*' data '<json>'`. The executor drops trade signals older than
+`MAX_SIGNAL_AGE_SECONDS` (default 30), so a stale BUY is never replayed after downtime.
 
 **Lifecycle of a trade**
 
@@ -327,9 +333,9 @@ You can also push a token through by hand:
 
 ```bash
 # run the risk checks on any mint
-docker exec -it solana-redis redis-cli PUBLISH trade_signal_raw '{"mint":"<ANY_TOKEN_MINT>"}'
+docker exec -it solana-redis redis-cli XADD trade_signal_raw '*' data '{"mint":"<ANY_TOKEN_MINT>"}'
 # simulate a buy
-docker exec -it solana-redis redis-cli PUBLISH trade_signal '{"action":"BUY","mint":"<ANY_TOKEN_MINT>"}'
+docker exec -it solana-redis redis-cli XADD trade_signal '*' data '{"action":"BUY","mint":"<ANY_TOKEN_MINT>"}'
 ```
 
 ### Going live
@@ -448,6 +454,17 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `CHECK_INTERVAL_SECONDS` | | `2` | Mark-to-market interval |
 </details>
 
+<details>
+<summary><b>Event bus (all services)</b></summary>
+
+| Variable | Default | Description |
+|---|---|---|
+| `STREAM_MAXLEN` | `10000` | Approximate max length of each stream |
+| `PUBSUB_MIRROR` | `true` | Also `PUBLISH` every message (for `redis-cli SUBSCRIBE` and older tools) |
+| `CONSUMER_NAME` | `main` | Consumer name in the group; set it only when running replicas |
+| `MAX_SIGNAL_AGE_SECONDS` (executor) | `30` | Ignore trade signals older than this; `0` disables |
+</details>
+
 ## 🛠 Make targets
 
 | Command | What it does |
@@ -496,7 +513,6 @@ Being honest about the current state helps contributors pick what to work on:
 
 - The scanner only watches **Raydium AMM V4 `initialize2`**. Many launches now happen on Pump.fun / PumpSwap,
   Raydium CPMM / LaunchLab and Meteora, which are not covered yet.
-- Redis **Pub/Sub is fire-and-forget**: a message published while a consumer is down is lost (Redis Streams would fix this).
 - `position-manager` re-publishes SELL on every tick until the SELL fill arrives (the executor de-duplicates
   only concurrent requests).
 - The executor trusts the Ultra `/execute` status; it does not re-check the transaction through its own RPC.

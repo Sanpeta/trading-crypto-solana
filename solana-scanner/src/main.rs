@@ -1,12 +1,13 @@
 // 0.25203
 
+mod streams;
+
 use std::env;
 use std::str::FromStr;
 use std::sync::Arc;
 use dotenv::dotenv;
 use futures_util::StreamExt;
 use log::{info, error}; // Removido 'warn' não usado
-use redis::AsyncCommands; // Importante para comandos async
 use solana_client::{
     nonblocking::pubsub_client::PubsubClient,
     rpc_client::RpcClient,
@@ -33,6 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rpc_url = env::var("SOLANA_RPC_URL").expect("SOLANA_RPC_URL não definido");
     let wss_url = env::var("SOLANA_WSS_URL").expect("SOLANA_WSS_URL não definido");
     let redis_addr = env::var("REDIS_ADDR").unwrap_or("redis://localhost:6379".to_string());
+    let bus = streams::StreamCfg::from_env();
     let out_channel = Arc::new(env::var("REDIS_CHANNEL").unwrap_or("trade_signal_raw".to_string()));
 
     info!("🚀 Iniciando Scanner Rust...");
@@ -75,10 +77,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Agora podemos clonar a conexão Redis porque ela é multiplexada (thread-safe)
             let mut r_con = multiplexed_con.clone();
             let channel = out_channel.clone();
+            let bus = bus.clone();
 
             tokio::spawn(async move {
-                if let Err(e) = process_new_pool(&rpc, &mut r_con, &channel, signature_str).await {
-                    error!("Erro no processamento: {}", e);
+                if let Err(e) = process_new_pool(&rpc, &mut r_con, &bus, &channel, signature_str).await {
+                    error!("Erro no processamento: {}", scrub_secrets(&e.to_string()));
                 }
             });
         }
@@ -90,6 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn process_new_pool(
     rpc: &RpcClient, 
     redis: &mut redis::aio::MultiplexedConnection, // Tipo correto para conexão async
+    bus: &streams::StreamCfg,
     channel: &str,
     sig_str: String
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -138,7 +142,7 @@ async fn process_new_pool(
                     };
 
                     let payload = serde_json::to_string(&msg)?;
-                    let _: () = redis.publish(channel, payload).await?;
+                    streams::publish(redis, bus, channel, &payload).await?;
 
                     return Ok(());
                 }
@@ -147,4 +151,51 @@ async fn process_new_pool(
     }
 
     Ok(())
+}
+
+/// Removes API keys from text before it is logged. RPC providers put the key
+/// in the URL query (`?api-key=...`) and HTTP client errors echo the full URL.
+fn scrub_secrets(text: &str) -> String {
+    const MARKERS: [&str; 4] = ["api-key=", "api_key=", "apikey=", "token="];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'outer: while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let hit = MARKERS
+            .iter()
+            .filter_map(|m| lower.find(m).map(|i| (i, m.len())))
+            .min_by_key(|(i, _)| *i);
+        match hit {
+            Some((i, len)) => {
+                out.push_str(&rest[..i + len]);
+                out.push_str("<redacted>");
+                let after = &rest[i + len..];
+                let end = after
+                    .find(|c: char| matches!(c, '&' | ')' | ' ' | '"' | '\'' | '\n' | ';' | ','))
+                    .unwrap_or(after.len());
+                rest = &after[end..];
+            }
+            None => {
+                out.push_str(rest);
+                break 'outer;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_are_scrubbed_from_logs() {
+        let e = "error sending request for url (https://mainnet.helius-rpc.com/?api-key=abc-123-def): timed out";
+        assert_eq!(
+            scrub_secrets(e),
+            "error sending request for url (https://mainnet.helius-rpc.com/?api-key=<redacted>): timed out"
+        );
+        assert_eq!(scrub_secrets("x?token=s3cr3t&y=1"), "x?token=<redacted>&y=1");
+        assert_eq!(scrub_secrets("nothing here"), "nothing here");
+    }
 }
