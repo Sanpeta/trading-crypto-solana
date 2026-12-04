@@ -82,7 +82,7 @@ flowchart LR
 |---|---|---|---|---|
 | `solana-scanner` | Rust | logs WSS | `trade_signal_raw` | ❌ |
 | `risk-guard` | Rust | `trade_signal_raw` | `trade_signal`, `trade_reject`, `trade_decisions` | ❌ |
-| `solana-executor` | Go | `trade_signal` | `trade_fills` | ✅ **só ele** |
+| `solana-executor` | Go | `trade_signal` | `trade_fills`, `trade_errors` | ✅ **só ele** |
 | `position-manager` | Go | `trade_fills` | `trade_signal` (SELL) | ❌ |
 
 Os formatos JSON de cada canal estão em [Message contracts](README.md#-message-contracts-redis).
@@ -98,10 +98,13 @@ Cada mint começa com score `0`. É **aprovado** quando **não há falha grave**
 | `mintAuthority` revogada | +10 | −80 | ✅ |
 | `freezeAuthority` revogada | +8 | −60 | ✅ |
 | Supply > 0 | — | −30 | |
-| Top-10 holders ≤ `MAX_TOP10_PCT` | +10 | −50 | ✅ |
+| Top-10 holders ≤ `MAX_TOP10_PCT` ¹ | +10 | −50 | ✅ |
 | Dev wallet ≤ `MAX_DEV_WALLET_PCT` (opcional) | +3 | −25 | |
 | Price impact Ultra ≤ `MAX_PRICE_IMPACT` | +8 | −35 | ✅ |
 | LP queimado ≥ `MIN_LP_LOCKED_PCT` | +10 | −5 (ou −40 com `REQUIRE_LP_LOCKED`) | se exigido |
+
+¹ Contas que guardam liquidez, e não pessoas, ficam **fora** do top-10: a authority da Raydium AMM V4
+(cofres do pool) e o incinerator, além dos owners em `EXCLUDED_HOLDER_OWNERS`. A fatia delas aparece em `metrics.pool_pct`.
 
 ## 📉 Estratégia de saída
 
@@ -134,7 +137,7 @@ Acompanhando:
 
 ```bash
 docker exec -it solana-redis redis-cli SUBSCRIBE trade_decisions   # decisões de risco
-docker exec -it solana-redis redis-cli SUBSCRIBE trade_fills       # trades executados
+docker exec -it solana-redis redis-cli SUBSCRIBE trade_fills trade_errors  # trades executados / falhos
 docker exec -it solana-redis redis-cli SMEMBERS positions          # posições abertas
 ```
 
@@ -174,7 +177,7 @@ Vulnerabilidades: veja [SECURITY.md](SECURITY.md).
 - O scanner só observa **Raydium AMM V4 `initialize2`**; Pump.fun/PumpSwap, Raydium CPMM/LaunchLab e Meteora ainda não.
 - Redis **Pub/Sub não tem garantia de entrega**: mensagem publicada com o consumidor fora do ar se perde.
 - O `position-manager` republica o SELL a cada tick até chegar o fill.
-- O executor não confirma a transação on-chain depois do `/execute`.
+- O executor confia no status do `/execute` do Ultra; não reconfere a transação pelo próprio RPC.
 - `REDIS_PASSWORD` ainda não está ligado nos serviços Rust (use `redis://:senha@host:porta`).
 - Ainda não há testes automatizados.
 

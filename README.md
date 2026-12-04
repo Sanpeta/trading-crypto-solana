@@ -118,7 +118,7 @@ All arrows between services are **Redis Pub/Sub channels**. Redis is the only sh
 |---|---|---|---|---|
 | [`solana-scanner`](solana-scanner/src/main.rs) | Rust | Solana WSS logs | `trade_signal_raw` | ❌ |
 | [`risk-guard`](risk-guard/src/main.rs) | Rust | `trade_signal_raw` | `trade_signal`, `trade_reject`, `trade_decisions` | ❌ |
-| [`solana-executor`](solana-executor/main.go) | Go | `trade_signal` | `trade_fills` | ✅ **only this one** |
+| [`solana-executor`](solana-executor/main.go) | Go | `trade_signal` | `trade_fills`, `trade_errors` | ✅ **only this one** |
 | [`position-manager`](position-manager/main.go) | Go | `trade_fills` | `trade_signal` (SELL) | ❌ |
 
 ## 📨 Message contracts (Redis)
@@ -166,6 +166,19 @@ A plain string containing only the mint is also accepted.
 </details>
 
 <details>
+<summary><b><code>trade_errors</code></b> — executor → dashboards / alerts</summary>
+
+Published when a trade does **not** go through (quote failed, price impact too high, signing failed, or the
+swap failed on-chain). A failed trade never produces a fill.
+
+```json
+{ "action": "BUY", "mint": "<TOKEN_MINT>", "stage": "execute", "status": "Failed", "code": -1, "error": "...", "signature": "<TX_SIGNATURE>", "ts": 1767225601 }
+```
+
+`stage` is one of `order`, `price_impact`, `sign`, `execute`.
+</details>
+
+<details>
 <summary><b><code>trade_decisions</code> / <code>trade_reject</code></b> — risk-guard audit trail</summary>
 
 ```json
@@ -182,6 +195,7 @@ A plain string containing only the mint is also accepted.
     "supply_raw": "1000000000000000",
     "decimals": 6,
     "top10_pct": 0.621,
+    "pool_pct": 0.18,
     "dev_wallet_pct": null,
     "ultra_price_impact": 0.04,
     "ultra_slippage_bps": 300,
@@ -206,11 +220,15 @@ A plain string containing only the mint is also accepted.
 | `mintAuthority` revoked | +10 | −80 | ✅ |
 | `freezeAuthority` revoked | +8 | −60 | ✅ |
 | Supply > 0 | — | −30 | |
-| Top-10 holders ≤ `MAX_TOP10_PCT` | +10 | −50 | ✅ |
+| Top-10 holders ≤ `MAX_TOP10_PCT` ¹ | +10 | −50 | ✅ |
 | Dev wallet ≤ `MAX_DEV_WALLET_PCT` (optional) | +3 | −25 | |
 | Ultra price impact ≤ `MAX_PRICE_IMPACT` | +8 | −35 | ✅ |
 | Ultra quote available | — | −10 / −3 | |
 | LP burned (incinerator) ≥ `MIN_LP_LOCKED_PCT` | +10 | −5 (or −40 if `REQUIRE_LP_LOCKED`) | if required |
+
+¹ Token accounts owned by liquidity, not by people, are **excluded** from the top-10: the Raydium AMM V4
+authority (pool vaults) and the incinerator, plus any owner listed in `EXCLUDED_HOLDER_OWNERS`. Their combined
+share is reported as `metrics.pool_pct`.
 
 A mint is **approved** when there is **no hard fail** and the **score ≥ 0**. A per-mint cooldown
 (`MINT_COOLDOWN_SECS`) prevents re-analyzing the same token.
@@ -265,8 +283,8 @@ docker compose logs -f
 # every risk decision, with reasons and metrics
 docker exec -it solana-redis redis-cli SUBSCRIBE trade_decisions
 
-# executed trades
-docker exec -it solana-redis redis-cli SUBSCRIBE trade_fills
+# executed trades / failed trades
+docker exec -it solana-redis redis-cli SUBSCRIBE trade_fills trade_errors
 
 # open positions
 docker exec -it solana-redis redis-cli SMEMBERS positions
@@ -325,7 +343,8 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `TRADE_DECISIONS_CHANNEL` | | `trade_decisions` | Audit output |
 | `INPUT_MINT` | | WSOL | Mint used to pay in the simulated quote |
 | `AMOUNT_LAMPORTS` | | `1000000` | Simulated trade size |
-| `MAX_TOP10_PCT` | | `0.35` | Max top-10 holder concentration |
+| `MAX_TOP10_PCT` | | `0.35` | Max top-10 holder concentration (excluding pool vaults) |
+| `EXCLUDED_HOLDER_OWNERS` | | — | Extra owners to exclude from the top-10 (comma-separated) |
 | `MAX_PRICE_IMPACT` | | `0.15` | Max price impact |
 | `ALLOW_TOKEN_2022` | | `false` | Accept Token-2022 mints |
 | `REQUIRE_LP_LOCKED` | | `false` | Make the LP-burn check a hard fail |
@@ -351,6 +370,7 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `REDIS_PASSWORD` | | — | Redis password |
 | `TRADE_SIGNAL_CHANNEL` | | `trade_signal` | Input channel (falls back to `REDIS_CHANNEL`) |
 | `TRADE_FILLS_CHANNEL` | | `trade_fills` | Output channel |
+| `TRADE_ERRORS_CHANNEL` | | `trade_errors` | Failed / aborted trades |
 | `MAX_PRICE_IMPACT_PCT` | | `0.25` | Abort the trade above this impact |
 | `ULTRA_SLIPPAGE_BPS` | | auto | Manual slippage (0–10000) |
 | `ULTRA_PRIORITY_FEE_LAMPORTS` | | auto | Manual priority fee |
@@ -419,7 +439,7 @@ Being honest about the current state helps contributors pick what to work on:
 - Redis **Pub/Sub is fire-and-forget**: a message published while a consumer is down is lost (Redis Streams would fix this).
 - `position-manager` re-publishes SELL on every tick until the SELL fill arrives (the executor de-duplicates
   only concurrent requests).
-- The executor does not confirm transactions on-chain after `/execute`; it trusts the Ultra response.
+- The executor trusts the Ultra `/execute` status; it does not re-check the transaction through its own RPC.
 - `REDIS_PASSWORD` is not wired into the Rust services yet (use a `redis://:password@host:port` URL).
 - No automated tests yet.
 

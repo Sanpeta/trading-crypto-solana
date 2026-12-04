@@ -13,7 +13,7 @@ use solana_commitment_config::CommitmentConfig;
 use solana_sdk::{pubkey::Pubkey, signature::Signature};
 use solana_transaction_status::{option_serializer::OptionSerializer, UiTransactionEncoding};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     str::FromStr,
     sync::Arc,
     time::{Duration, Instant},
@@ -28,6 +28,13 @@ const TOKEN_2022_PROGRAM_ID: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb
 
 // Incinerator (burn/dead address)
 const INCINERATOR: &str = "1nc1nerator11111111111111111111111111111111";
+
+// Owners whose token accounts hold liquidity, not a "whale" position.
+// They are excluded from the top-10 concentration check.
+const DEFAULT_EXCLUDED_HOLDER_OWNERS: &[&str] = &[
+    "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1", // Raydium AMM V4 authority (pool vaults)
+    INCINERATOR,
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RawSignal {
@@ -55,6 +62,7 @@ struct Metrics {
     supply_raw: String,
     decimals: u8,
     top10_pct: Option<f64>,
+    pool_pct: Option<f64>, // share held by excluded owners (pool vaults, incinerator)
     dev_wallet_pct: Option<f64>,
     ultra_price_impact: Option<f64>,
     ultra_slippage_bps: Option<i32>,
@@ -96,6 +104,8 @@ struct Settings {
     max_price_impact: f64,
     max_dev_wallet_pct: f64,
 
+    excluded_holder_owners: HashSet<Pubkey>,
+
     // optional
     dev_wallet: Option<String>,
 
@@ -135,6 +145,15 @@ fn redact_url(url: &str) -> String {
         Some((base, _)) => format!("{base}?<redacted>"),
         None => url.to_string(),
     }
+}
+
+fn parse_excluded_owners(extra: &str) -> Result<HashSet<Pubkey>> {
+    DEFAULT_EXCLUDED_HOLDER_OWNERS
+        .iter()
+        .copied()
+        .chain(extra.split(',').map(str::trim).filter(|v| !v.is_empty()))
+        .map(|v| Pubkey::from_str(v).with_context(|| format!("EXCLUDED_HOLDER_OWNERS: pubkey inválido {v}")))
+        .collect()
 }
 
 fn load_settings() -> Result<Settings> {
@@ -182,6 +201,8 @@ fn load_settings() -> Result<Settings> {
         max_top10_pct: env_f64("MAX_TOP10_PCT", 0.35),
         max_price_impact: env_f64("MAX_PRICE_IMPACT", 0.15),
         max_dev_wallet_pct: env_f64("MAX_DEV_WALLET_PCT", 0.03),
+
+        excluded_holder_owners: parse_excluded_owners(&env_string("EXCLUDED_HOLDER_OWNERS", ""))?,
 
         dev_wallet: {
             let v = env_string("DEV_WALLET_PUBKEY", "");
@@ -394,18 +415,12 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
     }
 
     let top = rpc.get_token_largest_accounts(&mint).await.context("get_token_largest_accounts")?;
-    let mut top10_sum: u128 = 0;
-    for (i, bal) in top.iter().take(10).enumerate() {
-        let a = bal.amount.amount.parse::<u128>().unwrap_or(0);
-        top10_sum = top10_sum.saturating_add(a);
-        if i == 0 && a == 0 {
-            // nada
-        }
-    }
+    let holders = resolve_holders(rpc, &top).await?;
 
     if supply_raw > 0 {
-        let top10_pct = (top10_sum as f64) / (supply_raw as f64);
+        let (top10_pct, pool_pct) = holder_concentration(&holders, &s.excluded_holder_owners, supply_raw);
         metrics.top10_pct = Some(top10_pct);
+        metrics.pool_pct = Some(pool_pct);
 
         if top10_pct > s.max_top10_pct {
             reasons.push(format!("Top10 muito concentrado: {:.2}% > {:.2}%", top10_pct * 100.0, s.max_top10_pct * 100.0));
@@ -541,6 +556,67 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
 
 // --------------------- RPC helpers ---------------------
 
+/// SPL token account layout: 0..32 mint, 32..64 owner, 64..72 amount (u64 LE).
+/// Works for Token-2022 accounts too (extensions come after the base layout).
+fn token_account_owner_amount(data: &[u8]) -> Option<(Pubkey, u64)> {
+    if data.len() < 72 {
+        return None;
+    }
+    let owner = Pubkey::new_from_array(data[32..64].try_into().ok()?);
+    let amount = u64::from_le_bytes(data[64..72].try_into().ok()?);
+    Some((owner, amount))
+}
+
+/// Resolves the owner of each largest token account with a single
+/// `getMultipleAccounts` call. Returns (owner, amount) pairs.
+async fn resolve_holders(
+    rpc: &RpcClient,
+    largest: &[solana_client::rpc_response::RpcTokenAccountBalance],
+) -> Result<Vec<(Pubkey, u128)>> {
+    let addrs: Vec<Pubkey> = largest
+        .iter()
+        .filter_map(|b| Pubkey::from_str(&b.address).ok())
+        .collect();
+    if addrs.is_empty() {
+        return Ok(vec![]);
+    }
+    let accounts = rpc
+        .get_multiple_accounts(&addrs)
+        .await
+        .context("get_multiple_accounts(top holders)")?;
+
+    Ok(accounts
+        .into_iter()
+        .flatten()
+        .filter_map(|acc| token_account_owner_amount(&acc.data))
+        .map(|(owner, amt)| (owner, amt as u128))
+        .collect())
+}
+
+/// Returns (top10_pct, excluded_pct) as fractions of `supply`.
+/// Holders owned by `excluded` (pool vaults, incinerator) don't count as
+/// concentration; their combined share is reported separately.
+fn holder_concentration(holders: &[(Pubkey, u128)], excluded: &HashSet<Pubkey>, supply: u128) -> (f64, f64) {
+    if supply == 0 {
+        return (0.0, 0.0);
+    }
+    let excluded_sum: u128 = holders
+        .iter()
+        .filter(|(owner, _)| excluded.contains(owner))
+        .map(|(_, amt)| *amt)
+        .sum();
+
+    let mut rest: Vec<u128> = holders
+        .iter()
+        .filter(|(owner, _)| !excluded.contains(owner))
+        .map(|(_, amt)| *amt)
+        .collect();
+    rest.sort_unstable_by(|a, b| b.cmp(a));
+    let top10_sum: u128 = rest.iter().take(10).sum();
+
+    (top10_sum as f64 / supply as f64, excluded_sum as f64 / supply as f64)
+}
+
 fn parse_mint_authorities(data: &[u8]) -> Result<(Option<Pubkey>, Option<Pubkey>, u8)> {
     // SPL Mint base layout starts at 0..82 (Token-2022 may have extensions after)
     if data.len() < 82 {
@@ -657,30 +733,12 @@ async fn lp_locked_pct_incinerator(rpc: &RpcClient, lp_mint_str: &str) -> Result
     let largest = rpc.get_token_largest_accounts(&lp_mint).await.context("get_token_largest_accounts(lp)")?;
     let incinerator_pk = Pubkey::from_str(INCINERATOR).unwrap();
 
-    let mut incinerator_amt: u128 = 0;
-    for bal in largest.iter().take(10) {
-        let token_acc = Pubkey::from_str(&bal.address).ok();
-        if token_acc.is_none() {
-            continue;
-        }
-        let token_acc = token_acc.unwrap();
-        let acc = rpc.get_account(&token_acc).await.ok();
-        if acc.is_none() {
-            continue;
-        }
-        let data = acc.unwrap().data;
-        if data.len() < 72 {
-            continue;
-        }
-        // token account layout:
-        // 0..32 mint, 32..64 owner, 64..72 amount
-        let owner = Pubkey::new_from_array(data[32..64].try_into().unwrap());
-        let amt = u64::from_le_bytes(data[64..72].try_into().unwrap()) as u128;
-
-        if owner == incinerator_pk {
-            incinerator_amt = incinerator_amt.saturating_add(amt);
-        }
-    }
+    let incinerator_amt: u128 = resolve_holders(rpc, &largest[..largest.len().min(10)])
+        .await?
+        .into_iter()
+        .filter(|(owner, _)| *owner == incinerator_pk)
+        .map(|(_, amt)| amt)
+        .sum();
 
     Ok((incinerator_amt as f64) / (supply_raw as f64))
 }
@@ -713,4 +771,53 @@ async fn ultra_order(http: &reqwest::Client, s: &Settings, output_mint: &str) ->
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pk(n: u8) -> Pubkey {
+        Pubkey::new_from_array([n; 32])
+    }
+
+    #[test]
+    fn token_account_layout_is_parsed() {
+        let mut data = vec![0u8; 165];
+        data[32..64].copy_from_slice(&[7u8; 32]);
+        data[64..72].copy_from_slice(&42u64.to_le_bytes());
+        assert_eq!(token_account_owner_amount(&data), Some((pk(7), 42)));
+        assert_eq!(token_account_owner_amount(&data[..71]), None);
+    }
+
+    #[test]
+    fn pool_vault_is_excluded_from_top10() {
+        let pool = pk(1);
+        let excluded: HashSet<Pubkey> = [pool].into_iter().collect();
+        // pool holds 80% of supply, 3 wallets hold 5% each
+        let holders = vec![(pool, 800), (pk(2), 50), (pk(3), 50), (pk(4), 50)];
+        let (top10, pool_pct) = holder_concentration(&holders, &excluded, 1000);
+        assert!((top10 - 0.15).abs() < 1e-9, "top10={top10}");
+        assert!((pool_pct - 0.80).abs() < 1e-9, "pool={pool_pct}");
+    }
+
+    #[test]
+    fn only_ten_largest_non_excluded_count() {
+        let holders: Vec<(Pubkey, u128)> = (0..15u8).map(|i| (pk(i + 10), 10)).collect();
+        let (top10, pool_pct) = holder_concentration(&holders, &HashSet::new(), 1000);
+        assert!((top10 - 0.10).abs() < 1e-9);
+        assert_eq!(pool_pct, 0.0);
+    }
+
+    #[test]
+    fn zero_supply_is_safe() {
+        assert_eq!(holder_concentration(&[(pk(1), 5)], &HashSet::new(), 0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn default_excluded_owners_parse() {
+        let set = parse_excluded_owners("").unwrap();
+        assert_eq!(set.len(), DEFAULT_EXCLUDED_HOLDER_OWNERS.len());
+        assert!(parse_excluded_owners("not-a-pubkey").is_err());
+    }
 }
