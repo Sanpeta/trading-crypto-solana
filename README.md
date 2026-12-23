@@ -76,8 +76,9 @@ Most Solana trading bots are either closed-source, paid Telegram bots that hold 
 | 🧪 **Paper trading** | `DRY_RUN=true` (the default in the templates): real quotes, simulated fills, **nothing is signed** |
 | 📈 **Position management** | Take profit, stop loss, trailing stop and max hold time, marked to market every N seconds |
 | 📊 **Live dashboard** | Read-only web UI at `localhost:8080`: open positions with live PnL, every risk decision and trade, streamed over SSE |
+| 📼 **Permanent record** | Every signal, decision and trade in Postgres. `make report` shows what happened to approved **and** rejected tokens |
 | ♻️ **Crash-safe state** | Open positions persisted in Redis (`positions`, `pos:<mint>`) and reloaded on restart |
-| 🐳 **One command to run** | `docker compose up` — Redis with healthcheck + 5 services |
+| 🐳 **One command to run** | `docker compose up` — Redis, Postgres and 6 services |
 
 ## 🏗 Architecture
 
@@ -97,6 +98,8 @@ flowchart LR
     RPC -- logsSubscribe --> S
     S -- trade_signal_raw --> R
     R -- "trade_signal (BUY)" --> E
+    X["📼 recorder<br/><sub>Go · read-only</sub>"] --> PG[(Postgres)]
+    R -. every stream .-> X
     R -. trade_decisions .-> D["📊 dashboard<br/><sub>Go · read-only</sub>"]
     E -. "trade_fills / trade_errors" .-> D
     E -- trade_fills --> P
@@ -133,6 +136,7 @@ To inject a message by hand: `XADD <stream> '*' data '<json>'`. The executor dro
 | [`solana-executor`](solana-executor/main.go) | Go | `trade_signal` | `trade_fills`, `trade_errors` | ✅ **only this one** |
 | [`position-manager`](position-manager/main.go) | Go | `trade_fills` | `trade_signal` (SELL) | ❌ |
 | [`dashboard`](dashboard/main.go) | Go | `trade_decisions`, `trade_fills`, `trade_errors`, `pos:*` | web UI on `127.0.0.1:8080` | ❌ |
+| [`recorder`](recorder/main.go) | Go | every stream, `pos:*` | Postgres | ❌ |
 
 ## 📨 Message contracts (Redis)
 
@@ -214,6 +218,7 @@ and without a fill they would sit there with no stop loss.
   "source": "pumpswap_create_pool",
   "pass": false,
   "score": -32,
+  "blocked_by": ["top10"],
   "reasons": ["Top10 muito concentrado: 62.10% > 35.00%"],
   "metrics": {
     "token_program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
@@ -224,6 +229,7 @@ and without a fill they would sit there with no stop loss.
     "top10_pct": 0.621,
     "pool_pct": 0.18,
     "dev_wallet_pct": null,
+    "price_usd": 0.0000198,
     "ultra_price_impact": 0.04,
     "ultra_slippage_bps": 300,
     "ultra_fees_sol": { "signature": 0.000005, "priority": 0.0001, "rent": 0.002, "est_total_in_plus_fees": 0.012105 },
@@ -273,6 +279,16 @@ For graduated tokens the LP check passes: Pump.fun burns the pool's LP tokens at
 
 A mint is **approved** when there is **no hard fail** and the **score ≥ 0**. A per-mint cooldown
 (`MINT_COOLDOWN_SECS`) prevents re-analyzing the same token.
+
+### Is the filter right?
+
+The `recorder` keeps following every analyzed token, **rejected ones included**, and saves its price 1m, 5m, 15m, 1h,
+6h and 24h after the decision. `make report` (or `make report DAYS=30`) then shows:
+
+- what happened to the tokens it approved, next to the ones it rejected;
+- for tokens stopped by a **single** filter, what that filter alone kept out. If they mostly went up, it is too strict.
+
+Look at it before changing a limit. Rows with fewer than 30 tokens are marked, because they say more about luck.
 
 ## 📉 Exit strategy
 
@@ -456,6 +472,21 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 </details>
 
 <details>
+<summary><b>recorder</b></summary>
+
+| Variable | Required | Default | Description |
+|---|:---:|---|---|
+| `REDIS_ADDR` / `REDIS_PASSWORD` / `REDIS_DB` | | `redis://localhost:6379` | Redis |
+| `DATABASE_URL` | | — | Postgres URL. Without it, the standard `PGHOST`, `PGUSER`, `PGPASSWORD`… are used, as compose does |
+| `JUP_API_KEY` / `JUP_BASE` | | — / `https://api.jup.ag` | Price lookups; they work without a key |
+| `MARKS_INTERVAL_SECONDS` | | `10` | How often the value of open positions is saved |
+| `POSTGRES_PASSWORD` (root `.env`) | | `solana` | Set when the database is first created |
+
+Tables: `tokens`, `decisions`, `price_checks`, `trades`, `trade_errors`, `price_marks`, and the view `positions`
+(entry, exit and PnL of each one). The schema is in [`recorder/migrations`](recorder/migrations) and is applied on start.
+</details>
+
+<details>
 <summary><b>dashboard</b></summary>
 
 | Variable | Required | Default | Description |
@@ -513,12 +544,14 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `make watch-decisions` / `make watch-trades` / `make positions` | Inspect Redis |
 | `make pause` / `make resume` | Kill switch: stop buying / buy again |
 | `make limits` / `make limits-reset` | Show / forget the purchases counted by the account limits |
+| `make report` | Is the risk filter choosing well? (`DAYS=7`) |
+| `make psql` | Open the database |
 | `make lint` / `make test` | `go vet` + `cargo clippy` / `go test` + `cargo test` |
 
 ## 🖥 Running without Docker
 
 ```bash
-docker run -d --name solana-redis -p 6379:6379 redis:7-alpine
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d redis postgres   # on localhost only
 
 # Rust services (Rust ≥ 1.85)
 (cd solana-scanner && RUST_LOG=info cargo run --release)
@@ -527,6 +560,7 @@ docker run -d --name solana-redis -p 6379:6379 redis:7-alpine
 # Go services (Go ≥ 1.24)
 (cd solana-executor  && go run .)
 (cd position-manager && go run .)
+(cd recorder && DATABASE_URL=postgres://solana:solana@localhost:5432/solana go run .)
 ```
 
 Outside Docker, point `REDIS_ADDR` to `localhost` (`redis://localhost:6379` for the URL-based services,
@@ -585,8 +619,9 @@ Want to help? Pick a `good first issue` and comment that you are on it 🙌
 
 ```
 .
-├── docker-compose.yml          # Redis + 5 services (prebuilt images or --build)
+├── docker-compose.yml          # Redis + Postgres + 6 services (prebuilt images or --build)
 ├── docker-compose.dry-run.yml  # overlay forcing DRY_RUN
+├── docker-compose.dev.yml      # overlay publishing Redis and Postgres on localhost
 ├── Makefile                    # make setup / pull / up / logs / test …
 ├── CHANGELOG.md
 ├── .env.example                # compose-level vars (REDIS_PASSWORD)
@@ -602,6 +637,7 @@ Want to help? Pick a `good first issue` and comment that you are on it 🙌
 ├── position-manager/           # 🐹 TP/SL/trailing/max-hold
 │   ├── main.go
 │   └── .env.example
+├── recorder/                   # 🐹 permanent record in Postgres + filter report
 ├── dashboard/                  # 🐹 read-only live web UI (SSE)
 │   ├── main.go
 │   └── web/index.html

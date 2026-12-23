@@ -61,6 +61,7 @@ struct Decision {
     source: Option<String>, // where the scanner saw it, e.g. "pumpswap_create_pool"
     pass: bool,
     score: i32,
+    blocked_by: Vec<&'static str>, // stable names of the filters that rejected it
     reasons: Vec<String>,
     metrics: Metrics,
 }
@@ -76,6 +77,7 @@ struct Metrics {
     top10_pct: Option<f64>,
     pool_pct: Option<f64>, // share held by excluded owners (pool vaults, incinerator)
     dev_wallet_pct: Option<f64>,
+    price_usd: Option<f64>, // what one token costs in this quote, impact included
     ultra_price_impact: Option<f64>,
     ultra_slippage_bps: Option<i32>,
     ultra_fees_sol: Option<FeesSol>,
@@ -279,6 +281,8 @@ struct UltraOrderResp {
     #[serde(default)]
     inUsdValue: Option<f64>,
     #[serde(default)]
+    outAmount: Option<String>,
+    #[serde(default)]
     outUsdValue: Option<f64>,
     #[serde(default)]
     swapUsdValue: Option<f64>,
@@ -440,6 +444,7 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
             source: None,
             pass: false,
             score,
+            blocked_by: vec!["not_a_token"],
             reasons,
             metrics,
         });
@@ -565,6 +570,7 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
                 }
 
                 metrics.ultra_slippage_bps = u.slippageBps;
+                metrics.price_usd = quoted_price_usd(&u, metrics.decimals);
 
                 if let (Some(sig_fee), Some(pri_fee), Some(rent_fee)) =
                     (u.signatureFeeLamports, u.prioritizationFeeLamports, u.rentFeeLamports)
@@ -652,17 +658,11 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
     }
 
     // --- decisão final
-    let hard_fail = reasons.iter().any(|r| {
-        r.contains("mintAuthority") ||
-        r.contains("freezeAuthority") ||
-        r.contains("Token-2022 detectado") ||
-        r.contains("Top10 muito concentrado") ||
-        r.contains("priceImpact alto") ||
-        r.contains("Liquidez insuficiente") ||
-        (s.require_lp_locked && r.contains("LP não parece"))
-    });
-
-    let pass = !hard_fail && score >= 0;
+    let mut blocked_by = hard_fails(&reasons, s.require_lp_locked);
+    if blocked_by.is_empty() && score < 0 {
+        blocked_by.push("low_score");
+    }
+    let pass = blocked_by.is_empty();
 
     Ok(Decision {
         mint: mint_str.to_string(),
@@ -670,9 +670,38 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
         source: None,
         pass,
         score,
+        blocked_by,
         reasons,
         metrics,
     })
+}
+
+/// Filters that reject a token whatever its score: (name, how its reason is
+/// recognized). The names are stored by the recorder, so don't rename them.
+const HARD_FAILS: [(&str, &str); 6] = [
+    ("mint_authority", "mintAuthority"),
+    ("freeze_authority", "freezeAuthority"),
+    ("token_2022", "Token-2022 detectado"),
+    ("top10", "Top10 muito concentrado"),
+    ("price_impact", "priceImpact alto"),
+    ("liquidity", "Liquidez insuficiente"),
+];
+
+fn hard_fails(reasons: &[String], require_lp_locked: bool) -> Vec<&'static str> {
+    let given = |text: &str| reasons.iter().any(|r| r.contains(text));
+    let mut names: Vec<&'static str> =
+        HARD_FAILS.iter().filter(|(_, text)| given(text)).map(|(name, _)| *name).collect();
+    if require_lp_locked && given("LP não parece") {
+        names.push("lp_not_locked");
+    }
+    names
+}
+
+/// USD paid per whole token in a quote.
+fn quoted_price_usd(u: &UltraOrderResp, decimals: u8) -> Option<f64> {
+    let tokens = u.outAmount.as_deref()?.parse::<f64>().ok()? / 10f64.powi(decimals.into());
+    let price = u.inUsdValue? / tokens;
+    (price.is_finite() && price > 0.0).then_some(price)
 }
 
 // --------------------- RPC helpers ---------------------
@@ -1020,6 +1049,26 @@ mod tests {
             let pools = pumpswap_graduation_pools(&Pubkey::from_str(mint).unwrap());
             assert!(pools.contains(&Pubkey::from_str(pool).unwrap()), "{mint}");
         }
+    }
+
+    #[test]
+    fn rejections_name_their_filters() {
+        let all = |r: &[&str]| r.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let reasons = all(&["Top10 muito concentrado: 80.73% > 35.00%", &low_liquidity(None, 20.0).unwrap()]);
+        assert_eq!(hard_fails(&reasons, false), ["top10", "liquidity"]);
+        let lp = all(&["LP não parece lockado/burned o suficiente: 0.00% < 95.00%"]);
+        assert!(hard_fails(&lp, false).is_empty());
+        assert_eq!(hard_fails(&lp, true), ["lp_not_locked"]);
+    }
+
+    #[test]
+    fn price_comes_from_the_quote() {
+        let quote = |v: &str| serde_json::from_str::<UltraOrderResp>(v).unwrap();
+        // $0.60 buys 30,000 tokens of 6 decimals
+        let price = quoted_price_usd(&quote(r#"{"inUsdValue":0.6,"outAmount":"30000000000"}"#), 6).unwrap();
+        assert!((price - 0.00002).abs() < 1e-12, "{price}");
+        assert_eq!(quoted_price_usd(&quote(r#"{"inUsdValue":0.6,"outAmount":"0"}"#), 6), None);
+        assert_eq!(quoted_price_usd(&quote(r#"{"outAmount":"5"}"#), 6), None);
     }
 
     #[test]

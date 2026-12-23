@@ -23,6 +23,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - The dashboard replays recent history from the streams after a restart.
 
 ### Added
+- **recorder** (#46): keeps every signal, decision, trade, error and position
+  value in Postgres, across restarts and outages. It also saves the price of
+  every analyzed token, rejected ones included, up to 24h later.
+  `make report` uses that to show whether the risk filter is choosing well;
+  `make psql` opens the database.
+- Decisions carry `blocked_by` (stable filter names) and `metrics.price_usd`.
 - Kill switch: `make pause` / `make resume`, shown on the dashboard.
 - **Pump.fun graduations (PumpSwap)** as a scanner source (#31), 30 to 50
   new tokens an hour against one a day on Raydium V4. Turn it on with
@@ -54,6 +60,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
   persisted across restarts (#23).
 
 ### Security
+- docker compose no longer publishes the Redis port. It was open to the whole
+  local network, and anyone who can publish to it can make the executor trade.
+  To run a service outside Docker, add `docker-compose.dev.yml`.
 - API keys are scrubbed from executor RPC errors before they are logged or
   published to `trade_errors`.
 - API keys are scrubbed from risk-guard and scanner error logs (RPC client

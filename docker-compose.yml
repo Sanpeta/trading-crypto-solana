@@ -5,8 +5,8 @@ services:
   redis:
     image: redis:7-alpine
     container_name: solana-redis
-    ports:
-      - "6379:6379"
+    # No published port: whoever can publish here can make the executor trade.
+    # To reach it from the host, add docker-compose.dev.yml.
     volumes:
       - redis_data:/data
     environment:
@@ -119,5 +119,45 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  postgres:
+    image: postgres:16-alpine
+    container_name: solana-postgres
+    # no published port: use `make psql`
+    environment:
+      POSTGRES_USER: solana
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-solana}
+      POSTGRES_DB: solana
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "solana", "-h", "127.0.0.1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  recorder:
+    image: ghcr.io/sanpeta/trading-crypto-solana-recorder:${TAG:-latest}
+    build:
+      context: .
+      dockerfile: recorder/Dockerfile
+    container_name: recorder
+    env_file:
+      - path: recorder/.env
+        required: false
+    environment:
+      REDIS_ADDR: redis://redis:6379
+      PGHOST: postgres
+      PGUSER: solana
+      PGPASSWORD: ${POSTGRES_PASSWORD:-solana}
+      PGDATABASE: solana
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
+  postgres_data:
   redis_data:
