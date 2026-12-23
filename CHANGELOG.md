@@ -24,6 +24,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
   never executed after downtime; they go to `trade_errors` with `stage: "stale"`.
 
 ### Fixed
+- The scanner published the wrong mint (the pool's LP token) for about 1 in 5
+  new pools, and silently lost pools whose transaction wasn't readable on the
+  first try (#24). Replaying 54 real pool creations: 30 correct before, 54 now.
+  It also no longer blocks the async runtime on RPC calls and skips failed
+  transactions.
+- scanner and risk-guard can read version 1 transactions.
 - position-manager no longer sends a SELL on every tick while waiting for the
   fill: one SELL per `SELL_RETRY_SECONDS` (default 30), with the pending state
   persisted across restarts (#23).

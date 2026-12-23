@@ -525,7 +525,8 @@ Found a vulnerability? See [SECURITY.md](SECURITY.md).
 
 Being honest about the current state helps contributors pick what to work on:
 
-- The scanner only watches **Raydium AMM V4 `initialize2`**. Many launches now happen on Pump.fun / PumpSwap,
+- The scanner only watches **Raydium AMM V4 `initialize2`**, which now sees only about **one new pool a day**
+  (54 in the 47 days up to mid-December 2026), so expect very few signals until other sources land. Many launches now happen on Pump.fun / PumpSwap,
   Raydium CPMM / LaunchLab and Meteora, which are not covered yet.
 - If the executor is killed between `/execute` and the on-chain confirmation, that trade's fill is not recorded.
 - `REDIS_PASSWORD` is not wired into the Rust services yet (use a `redis://:password@host:port` URL).
