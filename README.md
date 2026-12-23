@@ -338,7 +338,7 @@ make pull up      # docker compose pull && docker compose up -d
 make logs
 ```
 
-Prefer building from source? `docker compose up -d --build`. To pin a release: `TAG=0.1.0 docker compose up -d`.
+Prefer building from source? `docker compose up -d --build`. To pin a release: `TAG=0.2.0 docker compose up -d`.
 `make up-dry` forces the executor into paper trading whatever its `.env` says. Run `make` to list every command.
 
 ### 4. Watch what is happening
