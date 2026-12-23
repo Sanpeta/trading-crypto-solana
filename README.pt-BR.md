@@ -82,7 +82,7 @@ Os serviços conversam por **Redis Streams** com consumer groups: mensagem publi
 
 1. O `solana-scanner` vê um log `initialize2` da Raydium → busca a transação → publica o mint novo em `trade_signal_raw`.
 2. O `risk-guard` lê a conta do mint, holders, LP e uma cotação Jupiter → calcula o score → publica **PASS** em `trade_signal` ou **REJECT** em `trade_reject` (e sempre em `trade_decisions`).
-3. O `solana-executor` recebe o BUY → pede a ordem ao Ultra → assina localmente → executa → publica o **fill** em `trade_fills`.
+3. O `solana-executor` recebe o BUY → pede a ordem ao Ultra → assina localmente → executa → espera a confirmação on-chain → publica o **fill** em `trade_fills`.
 4. O `position-manager` abre a posição → recota a cada `CHECK_INTERVAL_SECONDS` → quando uma regra de saída dispara, publica **SELL** em `trade_signal`.
 5. O executor vende → publica o fill de SELL → a posição é encerrada e removida do Redis.
 
@@ -194,9 +194,9 @@ Vulnerabilidades: veja [SECURITY.md](SECURITY.md).
 ## 🚧 Limitações conhecidas
 
 - O scanner só observa **Raydium AMM V4 `initialize2`**; Pump.fun/PumpSwap, Raydium CPMM/LaunchLab e Meteora ainda não.
-- O executor confia no status do `/execute` do Ultra; não reconfere a transação pelo próprio RPC.
+- Se o executor for morto entre o `/execute` e a confirmação on-chain, o fill daquele trade não é registrado.
 - `REDIS_PASSWORD` ainda não está ligado nos serviços Rust (use `redis://:senha@host:porta`).
-- Ainda não há testes automatizados.
+- A cobertura de testes é parcial: faltam o score de risco (#27) e as regras de saída (#28).
 
 ## 🗺 Roadmap
 
