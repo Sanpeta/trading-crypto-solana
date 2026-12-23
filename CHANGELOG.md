@@ -6,6 +6,22 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+The bot now sees where tokens really launch, can't spend more than you allow,
+and records everything so you can tell whether its filter is right.
+
+### Upgrading from 0.1.0
+1. `git pull && make setup` creates the new `recorder/.env`; your other `.env`
+   files are not touched.
+2. To follow Pump.fun, set `SCANNER_SOURCES=pumpswap,raydium_v4` in
+   `solana-scanner/.env` and `ALLOW_TOKEN_2022=safe` in `risk-guard/.env`.
+   Without both, the bot keeps watching only Raydium V4, about one pool a day.
+3. Trading live? Check the new account limits below: they are on by default.
+4. Update all services together (`make pull up`). They now talk over Redis
+   Streams, which 0.1.0 services don't read. Scripts that used `PUBLISH` to
+   send a signal must use `XADD`.
+
 ### Changed
 - **Account limits are on by default** (#47): 5 open positions, 1 SOL spent and
   0.1 SOL lost per 24h. If you trade larger amounts, raise them in
@@ -99,5 +115,6 @@ First public release.
 - The risk-guard kept failing its liquidity check when the taker wallet had
   insufficient funds; it now uses the quote Ultra still returns (#44).
 
-[Unreleased]: https://github.com/Sanpeta/trading-crypto-solana/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Sanpeta/trading-crypto-solana/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Sanpeta/trading-crypto-solana/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Sanpeta/trading-crypto-solana/releases/tag/v0.1.0
