@@ -1,0 +1,11 @@
+# Overlay for running a service outside Docker: makes Redis and Postgres
+# reachable from this machine, and only from it.
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d redis postgres
+# If a port is taken, set REDIS_PORT or POSTGRES_PORT in .env.
+services:
+  redis:
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+  postgres:
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"

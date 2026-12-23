@@ -93,6 +93,7 @@ Os serviços conversam por **Redis Streams** com consumer groups: mensagem publi
 | `solana-executor` | Go | `trade_signal` | `trade_fills`, `trade_errors` | ✅ **só ele** |
 | `position-manager` | Go | `trade_fills` | `trade_signal` (SELL) | ❌ |
 | `dashboard` | Go | `trade_decisions`, `trade_fills`, `trade_errors`, `pos:*` | web em `127.0.0.1:8080` | ❌ |
+| `recorder` | Go | todos os streams, `pos:*` | Postgres | ❌ |
 
 Os formatos JSON de cada canal estão em [Message contracts](README.md#-message-contracts-redis).
 
@@ -120,6 +121,17 @@ guardar metade do supply lá e sacar depois.
 
 ² Todo token atual da Pump.fun é Token-2022, então `false` rejeita todos. `safe` aceita só quando todas as extensões
 são descritivas (metadados, grupos); o resto é rejeitado, inclusive tipos desconhecidos.
+
+### O filtro está acertando?
+
+O `recorder` grava tudo no Postgres e continua acompanhando cada token analisado, **inclusive os rejeitados**: salva o
+preço 1m, 5m, 15m, 1h, 6h e 24h depois da decisão. O `make report` (ou `make report DAYS=30`) mostra:
+
+- o que aconteceu com os tokens aprovados, ao lado dos rejeitados;
+- para os barrados por um **único** filtro, o que aquele filtro deixou de fora. Se a maioria subiu, ele está rígido demais.
+
+Consulte antes de mudar um limite. Linhas com menos de 30 tokens vêm marcadas, porque dizem mais sobre sorte. Para
+consultar os dados direto: `make psql`.
 
 ## 📉 Estratégia de saída
 

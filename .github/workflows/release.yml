@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [solana-scanner, risk-guard, solana-executor, position-manager, dashboard]
+        service: [solana-scanner, risk-guard, solana-executor, position-manager, dashboard, recorder]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -71,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [solana-scanner, risk-guard, solana-executor, position-manager, dashboard]
+        service: [solana-scanner, risk-guard, solana-executor, position-manager, dashboard, recorder]
     steps:
       - uses: actions/download-artifact@v4
         with:
