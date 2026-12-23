@@ -2,7 +2,10 @@
 SERVICES   := solana-scanner risk-guard solana-executor position-manager dashboard recorder
 GO_SVCS    := solana-executor position-manager dashboard recorder
 RUST_SVCS  := risk-guard solana-scanner
+# -it is for the commands that keep running. The others, above all the kill
+# switch, must also work from scripts and over ssh, where there is no terminal.
 REDIS_CLI  := docker exec -it solana-redis redis-cli
+REDIS_DO   := docker exec solana-redis redis-cli
 DAYS       := 7
 PORT       := $(or $(DASHBOARD_PORT),8080)
 
@@ -56,20 +59,20 @@ watch-trades: ## Stream fills and failed trades
 	$(REDIS_CLI) SUBSCRIBE trade_fills trade_errors
 
 positions: ## List open positions
-	$(REDIS_CLI) SMEMBERS positions
+	$(REDIS_DO) SMEMBERS positions
 
 pause: ## Kill switch: stop buying now (open positions can still be sold)
-	$(REDIS_CLI) SET control:paused 1
+	$(REDIS_DO) SET control:paused 1
 
 resume: ## Buy again after `make pause`
-	$(REDIS_CLI) DEL control:paused
+	$(REDIS_DO) DEL control:paused
 
 limits: ## Show the purchases counted by the account limits
-	@echo "live:"; $(REDIS_CLI) HVALS guard:trades
-	@echo "paper:"; $(REDIS_CLI) HVALS guard:trades:dry
+	@echo "live:"; $(REDIS_DO) HVALS guard:trades
+	@echo "paper:"; $(REDIS_DO) HVALS guard:trades:dry
 
 limits-reset: ## Forget those purchases (e.g. after selling by hand)
-	$(REDIS_CLI) DEL guard:trades guard:trades:dry
+	$(REDIS_DO) DEL guard:trades guard:trades:dry
 
 report: ## Is the risk filter choosing well? (DAYS=7)
 	@docker exec recorder recorder report -days $(DAYS)
