@@ -146,6 +146,7 @@ function onDecision(d, ts) {
     badge(d.pass ? 'b-pass' : 'b-reject', d.pass ? 'PASS' : 'REJECT'),
     tokenLink(d.mint),
     el('span', { class: 'score', text: `score ${d.score}` }),
+    d.source ? el('span', { class: 'score', text: d.source.split('_')[0] }) : null,
     el('a', { href: `https://birdeye.so/token/${d.mint}?chain=solana`, target: '_blank', rel: 'noopener', class: 'score', text: 'chart' }),
     el('span', { class: 'time', text: hhmmss(ts) }));
   const m = d.metrics || {};

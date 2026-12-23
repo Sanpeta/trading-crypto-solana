@@ -14,6 +14,15 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - The dashboard replays recent history from the streams after a restart.
 
 ### Added
+- **Pump.fun graduations (PumpSwap)** as a scanner source (#31), 30 to 50
+  new tokens an hour against one a day on Raydium V4. Turn it on with
+  `SCANNER_SOURCES=pumpswap,raydium_v4`; without the variable nothing changes.
+  Pools not created by Pump.fun, or priced in a fake "SOL", are ignored.
+- risk-guard understands graduated tokens: their pool is not counted as a
+  whale, and their burned LP counts as locked.
+- `ALLOW_TOKEN_2022=safe`: accept Token-2022 mints whose extensions are all
+  harmless. Needed for Pump.fun tokens; `true` and `false` work as before.
+- Decisions carry `source` and `metrics.token_extensions`.
 - **On-chain confirmation** (#45): in live mode a fill is only recorded after
   the transaction is confirmed on your RPC, using the token amount that really
   moved. Failed or dropped transactions go to `trade_errors`
