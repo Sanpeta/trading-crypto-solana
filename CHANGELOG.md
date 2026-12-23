@@ -7,6 +7,15 @@ and the project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
+- **Account limits are on by default** (#47): 5 open positions, 1 SOL spent and
+  0.1 SOL lost per 24h. If you trade larger amounts, raise them in
+  `solana-executor/.env`; `0` turns one off.
+- **`MIN_LIQUIDITY_SOL`** (risk-guard, default 20): tokens whose launch pool
+  holds less SOL, or can't be measured, are rejected.
+- SELLs are no longer aborted by price impact: a stop loss could never leave a
+  collapsing token. `MAX_SELL_PRICE_IMPACT_PCT` brings a limit back.
+- risk-guard reads the chain at `confirmed` instead of `finalized`, about 13s
+  fresher.
 - **Redis Streams** replace Pub/Sub between services (#32): one consumer group
   per service, acknowledgement after processing, pending messages re-delivered
   after a crash. Messages are still mirrored to Pub/Sub (`PUBSUB_MIRROR`).
@@ -14,6 +23,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - The dashboard replays recent history from the streams after a restart.
 
 ### Added
+- Kill switch: `make pause` / `make resume`, shown on the dashboard.
 - **Pump.fun graduations (PumpSwap)** as a scanner source (#31), 30 to 50
   new tokens an hour against one a day on Raydium V4. Turn it on with
   `SCANNER_SOURCES=pumpswap,raydium_v4`; without the variable nothing changes.

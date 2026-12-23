@@ -75,6 +75,7 @@
 <body>
 <header>
   <h1>⚡ trading-crypto-solana <span>· live pipeline</span></h1>
+  <span class="badge b-error" id="paused" title="No new buys. Resume with: make resume" hidden>PAUSED</span>
   <span class="conn"><span class="dot" id="dot"></span><span id="connText">connecting…</span></span>
 </header>
 
@@ -211,6 +212,7 @@ function connect() {
   es.onmessage = (msg) => {
     const ev = JSON.parse(msg.data);
     if (ev.type === 'positions') return onPositions(ev.data || []);
+    if (ev.type === 'status') { $('paused').hidden = !ev.data.paused; return; }
     if (ev.type === 'decision') onDecision(ev.data, ev.ts);
     else if (ev.type === 'fill') onFill(ev.data, ev.ts);
     else if (ev.type === 'error') onError(ev.data, ev.ts);

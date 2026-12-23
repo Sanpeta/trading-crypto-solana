@@ -51,7 +51,7 @@ type FillEvent struct {
 type ErrorEvent struct {
 	Action    string `json:"action"`
 	Mint      string `json:"mint"`
-	Stage     string `json:"stage"` // order | price_impact | sign | execute | confirm | stale
+	Stage     string `json:"stage"` // guard | order | price_impact | sign | execute | confirm | stale
 	Status    string `json:"status,omitempty"`
 	Code      *int   `json:"code,omitempty"`
 	Error     string `json:"error"`
@@ -134,6 +134,10 @@ func main() {
 	}
 
 	cfg := mustLoadConfig()
+	limits, err := loadLimits(cfg.InputMint)
+	if err != nil {
+		log.Fatalf("❌ %v", err)
+	}
 
 	// Redis
 	rdb := redis.NewClient(&redis.Options{
@@ -167,12 +171,18 @@ func main() {
 	streams := NewStreams(rdb)
 	bus := &Bus{streams: streams, fillsCh: fillsCh, errorsCh: errorsCh}
 
+	guard := NewGuard(limits, wallet == nil, newRedisGuardStore(rdb, wallet == nil))
+	log.Printf("🛡️ Limites: %s", limits.Describe())
+	if limits.MaxDailySpend > 0 && cfg.AmountLamports > limits.MaxDailySpend {
+		log.Printf("⚠️ AMOUNT_LAMPORTS é maior que MAX_DAILY_SPEND_SOL: nenhuma compra vai passar")
+	}
+
 	// Signals older than this are dropped: after a restart we never replay a
 	// stale BUY at a price nobody approved.
 	maxAge := time.Duration(envInt("MAX_SIGNAL_AGE_SECONDS", 30)) * time.Second
 
 	log.Printf("🔫 Executor armado! Aguardando sinal em '%s'...", signalCh)
-	err := streams.Consume(ctx, signalCh, "executor", func(m StreamMsg) {
+	err = streams.Consume(ctx, signalCh, "executor", func(m StreamMsg) {
 		if stale(m, maxAge, time.Now()) {
 			log.Printf("⏭️ sinal antigo ignorado (%s, %v): %s", m.ID, m.Age(time.Now()).Round(time.Second), m.Payload)
 			bus.Error(ErrorEvent{Stage: "stale", Error: "signal older than MAX_SIGNAL_AGE_SECONDS: " + m.Payload})
@@ -187,7 +197,7 @@ func main() {
 			return
 		}
 		log.Printf("\n🚨 SINAL: action=%s mint=%s amount=%s", sig.Action, sig.Mint, sig.Amount)
-		go executeUltraTrade(chain, wallet, cfg, ultra, bus, sig)
+		go executeUltraTrade(chain, wallet, cfg, ultra, bus, guard, sig)
 	})
 	log.Fatalf("❌ consumer parou: %v", err)
 }
@@ -226,6 +236,9 @@ type Config struct {
 	InputMint      string
 	AmountLamports uint64
 	MaxPriceImpact float64
+	// Selling is almost never blocked: refusing to leave a token because its
+	// price is collapsing only makes the loss bigger.
+	MaxSellPriceImpact float64
 
 	// Ultra API
 	JupBase   string
@@ -274,6 +287,15 @@ func mustLoadConfig() Config {
 		}
 	}
 
+	maxSellPI := 1.0
+	if v := get("MAX_SELL_PRICE_IMPACT_PCT"); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || f <= 0 {
+			panic("MAX_SELL_PRICE_IMPACT_PCT inválido (fração > 0, ex.: 0.5)")
+		}
+		maxSellPI = f
+	}
+
 	base := get("JUP_BASE")
 	if base == "" {
 		base = "https://api.jup.ag"
@@ -290,8 +312,11 @@ func mustLoadConfig() Config {
 		InputMint:      inputMint,
 		AmountLamports: amt,
 		MaxPriceImpact: maxPI,
-		JupBase:        base,
-		JupAPIKey:      apiKey,
+
+		MaxSellPriceImpact: maxSellPI,
+
+		JupBase:   base,
+		JupAPIKey: apiKey,
 
 		Receiver:        get("ULTRA_RECEIVER"),
 		Payer:           get("ULTRA_PAYER"),
@@ -516,7 +541,7 @@ func (uc *UltraClient) Execute(ctx context.Context, signedTxB64, requestID strin
 
 var inFlight sync.Map // key -> struct{}
 
-func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra *UltraClient, bus *Bus, sig Signal) {
+func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra *UltraClient, bus *Bus, guard *Guard, sig Signal) {
 	key := strings.ToUpper(sig.Action) + ":" + sig.Mint
 	if _, loaded := inFlight.LoadOrStore(key, struct{}{}); loaded {
 		log.Printf("⏭️ Ignorando %s (já em execução)", key)
@@ -555,6 +580,20 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 		return
 	}
 
+	// 0) LIMITS: a BUY reserves its slot and its money before anything else.
+	// `outcome` follows how far the trade got.
+	outcome, maxImpact := NothingBought, cfg.MaxSellPriceImpact
+	if action == "BUY" {
+		maxImpact = cfg.MaxPriceImpact
+		id, rejected := guard.Reserve(context.Background(), tokenMint, cfg.AmountLamports)
+		if rejected != nil {
+			log.Printf("🛡️ BUY bloqueado (%s): %s | %s", rejected.Rule, rejected.Detail, tokenMint)
+			bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "guard", Status: rejected.Rule, Error: rejected.Detail})
+			return
+		}
+		defer func() { guard.Settle(context.Background(), id, outcome) }()
+	}
+
 	// 1) ORDER
 	ctxOrder, cancelO := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancelO()
@@ -572,10 +611,10 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 	}
 
 	pi := order.ImpactFraction()
-	if pi > cfg.MaxPriceImpact {
-		log.Printf("🛑 Abortando: priceImpact=%.2f%% > max=%.2f%%", pi*100, cfg.MaxPriceImpact*100)
+	if pi > maxImpact {
+		log.Printf("🛑 Abortando: priceImpact=%.2f%% > max=%.2f%%", pi*100, maxImpact*100)
 		bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "price_impact",
-			Error: fmt.Sprintf("price impact %.2f%% > max %.2f%%", pi*100, cfg.MaxPriceImpact*100)})
+			Error: fmt.Sprintf("price impact %.2f%% > max %.2f%%", pi*100, maxImpact*100)})
 		return
 	}
 
@@ -584,6 +623,8 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 		fill := buildDryRunFill(order, action, tokenMint, time.Now())
 		log.Printf("🧪 [DRY] %s simulado em %v | in=%s out=%s usdIn=%.4f usdOut=%.4f",
 			action, time.Since(start), fill.InAmount, fill.OutAmount, fill.InUsdValue, fill.OutUsdValue)
+		outcome = Bought
+		recordSale(guard, fill)
 		bus.Fill(fill)
 		return
 	}
@@ -601,6 +642,7 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 	defer cancelE()
 
 	log.Println("🚀 Ultra /execute...")
+	outcome = MaybeBought // from here on, an error doesn't mean nothing was sent
 	execOut, err := ultra.Execute(ctxExec, signedB64, order.RequestID)
 	if err != nil {
 		log.Printf("❌ Execute falhou: %v", err)
@@ -610,6 +652,7 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 
 	// Ultra devolve signature mesmo quando o swap falha: só "Success" vira fill.
 	if !execOut.Succeeded() {
+		outcome = NothingBought
 		log.Printf("❌ Swap falhou on-chain | status=%s code=%v error=%s | https://solscan.io/tx/%s",
 			execOut.Status, derefInt(execOut.Code), execOut.Error, execOut.Signature)
 		bus.Error(ErrorEvent{
@@ -639,13 +682,28 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 		bus.Error(*failure)
 	}
 	if fill == nil {
+		outcome = NothingBought
 		return
 	}
+	outcome = Bought
+	recordSale(guard, *fill)
 	if !fill.Unconfirmed {
 		log.Printf("✅ CONFIRMADO on-chain em %v", time.Since(start))
 	}
 	fill.Ts = time.Now().Unix()
 	bus.Fill(*fill)
+}
+
+// recordSale updates the limits' ledger when the fill is a SELL.
+func recordSale(guard *Guard, fill FillEvent) {
+	if fill.Action != "SELL" {
+		return
+	}
+	proceeds, err := strconv.ParseUint(fill.OutAmount, 10, 64)
+	if err != nil {
+		log.Printf("⚠️ limites: valor recebido inválido na venda de %s: %q (conta como zero)", fill.Mint, fill.OutAmount)
+	}
+	guard.Sold(context.Background(), fill.Mint, proceeds)
 }
 
 // signOrderTx decodes the base64 transaction returned by Ultra /order, signs it

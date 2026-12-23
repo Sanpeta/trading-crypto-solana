@@ -29,7 +29,7 @@ var webFS embed.FS
 
 // Event is one item of the live feed.
 type Event struct {
-	Type string          `json:"type"` // decision | fill | error | positions
+	Type string          `json:"type"` // decision | fill | error | positions | status
 	Ts   int64           `json:"ts"`   // unix millis (receive time)
 	Data json.RawMessage `json:"data"`
 }
@@ -296,6 +296,10 @@ func pollPositions(ctx context.Context, rdb *redis.Client, hub *Hub, every time.
 	for {
 		if ps, err := loadPositions(ctx, rdb); err == nil {
 			hub.SetPositions(ps)
+		}
+		if n, err := rdb.Exists(ctx, "control:paused").Result(); err == nil {
+			data, _ := json.Marshal(map[string]bool{"paused": n > 0})
+			hub.broadcast(Event{Type: "status", Ts: time.Now().UnixMilli(), Data: data})
 		}
 		select {
 		case <-ctx.Done():

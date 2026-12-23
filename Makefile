@@ -6,7 +6,7 @@ REDIS_CLI  := docker exec -it solana-redis redis-cli
 PORT       := $(or $(DASHBOARD_PORT),8080)
 
 .DEFAULT_GOAL := help
-.PHONY: help setup pull up up-dry build down logs ps dashboard demo demo-clean watch-decisions watch-trades positions lint test
+.PHONY: help setup pull up up-dry build down logs ps dashboard demo demo-clean watch-decisions watch-trades positions pause resume limits limits-reset lint test
 
 help: ## List available targets
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -56,6 +56,19 @@ watch-trades: ## Stream fills and failed trades
 
 positions: ## List open positions
 	$(REDIS_CLI) SMEMBERS positions
+
+pause: ## Kill switch: stop buying now (open positions can still be sold)
+	$(REDIS_CLI) SET control:paused 1
+
+resume: ## Buy again after `make pause`
+	$(REDIS_CLI) DEL control:paused
+
+limits: ## Show the purchases counted by the account limits
+	@echo "live:"; $(REDIS_CLI) HVALS guard:trades
+	@echo "paper:"; $(REDIS_CLI) HVALS guard:trades:dry
+
+limits-reset: ## Forget those purchases (e.g. after selling by hand)
+	$(REDIS_CLI) DEL guard:trades guard:trades:dry
 
 lint: ## go vet + cargo clippy
 	@for s in $(GO_SVCS); do (cd $$s && go vet ./...) || exit 1; done

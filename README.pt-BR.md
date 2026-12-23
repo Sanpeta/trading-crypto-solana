@@ -110,6 +110,7 @@ Cada mint começa com score `0`. É **aprovado** quando **não há falha grave**
 | Top-10 holders ≤ `MAX_TOP10_PCT` ¹ | +10 | −50 | ✅ |
 | Dev wallet ≤ `MAX_DEV_WALLET_PCT` (opcional) | +3 | −25 | |
 | Price impact Ultra ≤ `MAX_PRICE_IMPACT` | +8 | −35 | ✅ |
+| SOL no pool de lançamento ≥ `MIN_LIQUIDITY_SOL` | +5 | −40 | ✅ |
 | LP queimado ≥ `MIN_LP_LOCKED_PCT` | +10 | −5 (ou −40 com `REQUIRE_LP_LOCKED`) | se exigido |
 
 ¹ Contas que guardam liquidez, e não pessoas, ficam **fora** do top-10: a authority da Raydium AMM V4 (cofres do
@@ -196,16 +197,28 @@ As tabelas completas (obrigatório / padrão) estão no [README em inglês](READ
 
 Vulnerabilidades: veja [SECURITY.md](SECURITY.md).
 
+### Limites da conta
+
+O executor guarda a chave, então a última palavra sobre cada compra é dele. **Vendas nunca são limitadas.** Os limites
+já vêm ligados e sobrevivem a restarts; `0` desliga cada um.
+
+- **Botão de parada:** `make pause` para de comprar na hora, `make resume` libera. O dashboard mostra `PAUSED`.
+- **`MAX_OPEN_POSITIONS`** (5): a compra reserva a vaga antes da ordem, então uma rajada de sinais não passa do limite.
+- **`MAX_DAILY_SPEND_SOL`** (1): total gasto em compras nas últimas 24h.
+- **`MAX_DAILY_LOSS_SOL`** (0.1): resultado líquido das últimas 24h. Posições abertas contam pelo preço atual, ou como
+  zero quando não dá para cotar.
+
+Se não der para ler os limites, nada é comprado. Taxas de rede e aluguel de conta (cerca de 0,002 SOL por token novo)
+não entram na conta. Rode um único executor por carteira.
+
 ## 🚧 Limitações conhecidas
 
 - Fontes cobertas: graduações da Pump.fun (30 a 50 por hora) e Raydium AMM V4 (cerca de uma por dia), medidas em
   dezembro de 2026. Raydium CPMM/LaunchLab, Meteora e tokens ainda na curva da Pump.fun não estão cobertos.
-- Ainda não há checagem de liquidez mínima (#57). Um token que todos já venderam pode parecer bem distribuído, porque
-  quase todo o supply voltou para o pool. É comum: de 44 graduações amostradas, 35 tinham menos de 5 SOL no pool em
-  poucas horas, contra 85 na graduação.
-- Ainda não há limite de posições abertas nem de gasto diário (#47). Com `pumpswap` ligado e `DRY_RUN=false`, cada
-  token aprovado é uma compra real de `AMOUNT_LAMPORTS`.
-- Se o executor for morto entre o `/execute` e a confirmação on-chain, o fill daquele trade não é registrado.
+- A liquidez é checada na aprovação, não depois. A maioria dos tokens graduados perde quase toda ela em poucas horas
+  (35 de 44 amostrados), então as posições ficam expostas a um esvaziamento repentino.
+- Se o executor for morto entre o `/execute` e a confirmação on-chain, ou se o `/execute` nunca responder, o fill
+  daquele trade não é registrado e os tokens ficam sem stop loss. O valor ainda conta no gasto diário.
 - `REDIS_PASSWORD` ainda não está ligado nos serviços Rust (use `redis://:senha@host:porta`).
 - A cobertura de testes é parcial: faltam o score de risco (#27) e as regras de saída (#28).
 
