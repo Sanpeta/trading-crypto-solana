@@ -1,16 +1,17 @@
-// 0.25203
-
+mod raydium;
+mod retry;
 mod streams;
 
 use std::env;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use dotenv::dotenv;
 use futures_util::StreamExt;
-use log::{info, error}; // Removido 'warn' não usado
+use log::{error, info, warn};
+use raydium::RAYDIUM_V4_PROGRAM_ID;
 use solana_client::{
-    nonblocking::pubsub_client::PubsubClient,
-    rpc_client::RpcClient,
+    nonblocking::{pubsub_client::PubsubClient, rpc_client::RpcClient},
     rpc_config::{RpcTransactionConfig, RpcTransactionLogsConfig, RpcTransactionLogsFilter},
 };
 use solana_sdk::{
@@ -18,12 +19,17 @@ use solana_sdk::{
     pubkey::Pubkey,
     signature::Signature,
 };
-use solana_transaction_status::{UiTransactionEncoding, option_serializer::OptionSerializer}; // Removido UiMessage, adicionado OptionSerializer
+use solana_transaction_status::UiTransactionEncoding;
 
-// ID Oficial da Raydium V4 (AMM)
-const RAYDIUM_V4_PROGRAM_ID: &str = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8";
-// Token WSOL
-const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
+const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+// The log arrives at `processed`, but the transaction can only be read at
+// `confirmed`, usually within a second. Asking once loses many pools.
+const FETCH_TX: retry::Backoff = retry::Backoff {
+    first: Duration::from_millis(200),
+    max: Duration::from_secs(1),
+    give_up_after: Duration::from_secs(20),
+};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -46,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("✅ Redis Async conectado");
 
     // 3. Clientes Solana
-    let rpc_client = Arc::new(RpcClient::new(rpc_url));
+    let rpc_client = Arc::new(RpcClient::new_with_timeout(rpc_url, RPC_TIMEOUT));
     let pubsub_client = PubsubClient::new(&wss_url).await?;
 
     // 4. Inscrever nos Logs da Raydium
@@ -65,6 +71,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 5. Loop Infinito
     while let Some(response) = logs_stream.next().await {
+        // a failed transaction created no pool
+        if response.value.err.is_some() {
+            continue;
+        }
         let logs = response.value.logs;
         let signature_str = response.value.signature;
 
@@ -91,65 +101,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn process_new_pool(
-    rpc: &RpcClient, 
-    redis: &mut redis::aio::MultiplexedConnection, // Tipo correto para conexão async
+    rpc: &RpcClient,
+    redis: &mut redis::aio::MultiplexedConnection,
     bus: &streams::StreamCfg,
     channel: &str,
-    sig_str: String
+    sig_str: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    
     let signature = Signature::from_str(&sig_str)?;
-
-    let tx = rpc.get_transaction_with_config(
-        &signature,
-        RpcTransactionConfig {
-            encoding: Some(UiTransactionEncoding::Json),
-            commitment: Some(CommitmentConfig::confirmed()),
-            max_supported_transaction_version: Some(0),
-        },
-    );
-
-    let confirmed_tx = match tx {
-        Ok(tx) => tx,
-        Err(_) => return Ok(()),
+    let config = RpcTransactionConfig {
+        encoding: Some(UiTransactionEncoding::Json),
+        commitment: Some(CommitmentConfig::confirmed()),
+        max_supported_transaction_version: Some(1),
     };
 
-    // CORREÇÃO AQUI: Lidando com OptionSerializer
-    if let Some(meta) = confirmed_tx.transaction.meta {
-        // Usamos OptionSerializer::Some para casar o padrão corretamente
-        if let OptionSerializer::Some(post_token_balances) = meta.post_token_balances {
-            for balance in post_token_balances {
-                let mint = balance.mint;
-                
-                if mint != WSOL_MINT && mint != "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" {
-                    let token_address = mint.clone();
-                    info!("🔥 NOVA MOEDA: {}", token_address);
+    let tx = retry::retry(FETCH_TX, || rpc.get_transaction_with_config(&signature, config))
+        .await
+        .map_err(|e| format!("pool perdido, transação {sig_str} não pôde ser lida: {e}"))?;
 
-                    // Publicar no Redis (Async)
-                    #[derive(serde::Serialize)]
-                    struct RawSignalMsg {
-                        mint: String,
-                        sig: String,
-                        source: String,
-                        ts: i64,
-                    }
+    let Some(token) = raydium::find_new_token(&tx) else {
+        warn!("⏭️ {sig_str} não cria um pool Raydium V4 com token novo, ignorando");
+        return Ok(());
+    };
+    info!("🔥 NOVA MOEDA: {token}");
 
-                    let msg = RawSignalMsg {
-                        mint: token_address.clone(),
-                        sig: sig_str.clone(),
-                        source: "raydium_initialize2".to_string(),
-                        ts: chrono::Utc::now().timestamp(),
-                    };
-
-                    let payload = serde_json::to_string(&msg)?;
-                    streams::publish(redis, bus, channel, &payload).await?;
-
-                    return Ok(());
-                }
-            }
-        }
+    #[derive(serde::Serialize)]
+    struct RawSignalMsg {
+        mint: String,
+        sig: String,
+        source: String,
+        ts: i64,
     }
-
+    let payload = serde_json::to_string(&RawSignalMsg {
+        mint: token,
+        sig: sig_str,
+        source: "raydium_initialize2".to_string(),
+        ts: chrono::Utc::now().timestamp(),
+    })?;
+    streams::publish(redis, bus, channel, &payload).await?;
     Ok(())
 }
 

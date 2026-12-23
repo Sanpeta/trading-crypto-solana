@@ -194,6 +194,7 @@ Vulnerabilidades: veja [SECURITY.md](SECURITY.md).
 ## 🚧 Limitações conhecidas
 
 - O scanner só observa **Raydium AMM V4 `initialize2`**; Pump.fun/PumpSwap, Raydium CPMM/LaunchLab e Meteora ainda não.
+  A V4 hoje tem só cerca de **um pool novo por dia** (54 em 47 dias, até meados de dezembro de 2026): espere poucos sinais.
 - Se o executor for morto entre o `/execute` e a confirmação on-chain, o fill daquele trade não é registrado.
 - `REDIS_PASSWORD` ainda não está ligado nos serviços Rust (use `redis://:senha@host:porta`).
 - A cobertura de testes é parcial: faltam o score de risco (#27) e as regras de saída (#28).
