@@ -166,6 +166,7 @@ function onFill(f, ts) {
   const head = el('div', { class: 'row' },
     badge(isBuy ? 'b-buy' : 'b-sell', (f.action || '?').toUpperCase()),
     f.dryRun ? badge('b-dry', 'DRY') : null,
+    f.unconfirmed ? badge('b-error', 'UNCONFIRMED') : null,
     tokenLink(f.mint), el('span', { class: 'time', text: hhmmss(ts) }));
   const sub = el('div', { class: 'sub' },
     `in ${f.inAmount} (${usd(f.inUsdValue)}) → out ${f.outAmount} (${usd(f.outUsdValue)}) · `, txLink(f.signature));

@@ -41,6 +41,9 @@ type FillEvent struct {
 	Signature   string  `json:"signature"`
 	Ts          int64   `json:"ts"`
 	DryRun      bool    `json:"dryRun,omitempty"`
+	// Unconfirmed: Ultra reported success but the chain could not be checked
+	// before CONFIRM_TIMEOUT_SECONDS.
+	Unconfirmed bool `json:"unconfirmed,omitempty"`
 }
 
 // ErrorEvent is published when a trade does not go through, so dashboards and
@@ -48,7 +51,7 @@ type FillEvent struct {
 type ErrorEvent struct {
 	Action    string `json:"action"`
 	Mint      string `json:"mint"`
-	Stage     string `json:"stage"` // order | price_impact | sign | execute
+	Stage     string `json:"stage"` // order | price_impact | sign | execute | confirm | stale
 	Status    string `json:"status,omitempty"`
 	Code      *int   `json:"code,omitempty"`
 	Error     string `json:"error"`
@@ -56,9 +59,13 @@ type ErrorEvent struct {
 	Ts        int64  `json:"ts"`
 }
 
+type publisher interface {
+	Publish(ctx context.Context, stream, payload string) error
+}
+
 // Bus groups the Redis channels the executor publishes to.
 type Bus struct {
-	streams  *Streams
+	streams  publisher
 	fillsCh  string
 	errorsCh string
 }
@@ -149,9 +156,10 @@ func main() {
 		log.Printf("💰 Carteira ativa: %s", wallet.PublicKey().String())
 	}
 
-	var rpcClient *rpc.Client
+	// Interface, not *rpc.Client: a nil pointer stored in it would not be nil.
+	var chain chainRPC
 	if rpcURL != "" {
-		rpcClient = rpc.New(rpcURL)
+		chain = rpc.New(rpcURL)
 	}
 
 	// Ultra client
@@ -179,7 +187,7 @@ func main() {
 			return
 		}
 		log.Printf("\n🚨 SINAL: action=%s mint=%s amount=%s", sig.Action, sig.Mint, sig.Amount)
-		go executeUltraTrade(rpcClient, wallet, cfg, ultra, bus, sig)
+		go executeUltraTrade(chain, wallet, cfg, ultra, bus, sig)
 	})
 	log.Fatalf("❌ consumer parou: %v", err)
 }
@@ -238,6 +246,10 @@ type Config struct {
 	BroadcastFeeType    string
 	PriorityFeeLamports *uint64
 	JitoTipLamports     *uint64
+
+	// On-chain confirmation after /execute
+	ConfirmTimeout time.Duration
+	ConfirmPoll    time.Duration
 }
 
 func mustLoadConfig() Config {
@@ -288,6 +300,9 @@ func mustLoadConfig() Config {
 
 		ExcludeRouters: get("ULTRA_EXCLUDE_ROUTERS"),
 		ExcludeDexes:   get("ULTRA_EXCLUDE_DEXES"),
+
+		ConfirmTimeout: time.Duration(max(envInt("CONFIRM_TIMEOUT_SECONDS", 90), 1)) * time.Second,
+		ConfirmPoll:    time.Second,
 	}
 
 	if v := get("ULTRA_REFERRAL_FEE"); v != "" {
@@ -501,7 +516,7 @@ func (uc *UltraClient) Execute(ctx context.Context, signedTxB64, requestID strin
 
 var inFlight sync.Map // key -> struct{}
 
-func executeUltraTrade(rpcClient *rpc.Client, wallet *solana.Wallet, cfg Config, ultra *UltraClient, bus *Bus, sig Signal) {
+func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra *UltraClient, bus *Bus, sig Signal) {
 	key := strings.ToUpper(sig.Action) + ":" + sig.Mint
 	if _, loaded := inFlight.LoadOrStore(key, struct{}{}); loaded {
 		log.Printf("⏭️ Ignorando %s (já em execução)", key)
@@ -604,12 +619,12 @@ func executeUltraTrade(rpcClient *rpc.Client, wallet *solana.Wallet, cfg Config,
 		return
 	}
 
-	log.Printf("✅ EXECUTADO em %v | status=%s", time.Since(start), execOut.Status)
-	log.Printf("🔗 Solscan: https://solscan.io/tx/%s", execOut.Signature)
+	log.Printf("📨 Ultra aceitou em %v | https://solscan.io/tx/%s", time.Since(start), execOut.Signature)
 
-	// 4) Publica fill no Redis (para o position-manager)
+	// 4) CONFIRM: só vira fill o que a blockchain confirma. Enquanto isso o
+	// inFlight segura um SELL repetido para o mesmo mint.
 	// Mint da posição = tokenMint (tanto BUY quanto SELL)
-	bus.Fill(FillEvent{
+	fill, failure := settleFill(context.Background(), chain, wallet.PublicKey(), cfg, FillEvent{
 		Action:      action,
 		Mint:        tokenMint,
 		InAmount:    strings.TrimSpace(execOut.InputAmountResult),
@@ -617,11 +632,20 @@ func executeUltraTrade(rpcClient *rpc.Client, wallet *solana.Wallet, cfg Config,
 		InUsdValue:  order.InUsdValue,
 		OutUsdValue: order.OutUsdValue,
 		Signature:   execOut.Signature,
-		Ts:          time.Now().Unix(),
-	})
+	}, execOut.Slot)
 
-	// (Opcional) confirmação on-chain via RPC
-	_ = rpcClient
+	if failure != nil {
+		log.Printf("❌ confirmação on-chain: %s | %s | https://solscan.io/tx/%s", failure.Status, failure.Error, failure.Signature)
+		bus.Error(*failure)
+	}
+	if fill == nil {
+		return
+	}
+	if !fill.Unconfirmed {
+		log.Printf("✅ CONFIRMADO on-chain em %v", time.Since(start))
+	}
+	fill.Ts = time.Now().Unix()
+	bus.Fill(*fill)
 }
 
 // signOrderTx decodes the base64 transaction returned by Ultra /order, signs it

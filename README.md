@@ -120,7 +120,7 @@ To inject a message by hand: `XADD <stream> '*' data '<json>'`. The executor dro
 
 1. `solana-scanner` sees a Raydium `initialize2` log → fetches the tx → publishes the new mint to `trade_signal_raw`.
 2. `risk-guard` reads the mint account, holders, LP and a Jupiter quote → scores it → publishes **PASS** to `trade_signal` or **REJECT** to `trade_reject` (and always to `trade_decisions`).
-3. `solana-executor` receives the BUY → gets an Ultra order → signs it locally → executes → publishes a **fill** to `trade_fills`.
+3. `solana-executor` receives the BUY → gets an Ultra order → signs it locally → executes → waits for the on-chain confirmation → publishes a **fill** to `trade_fills`.
 4. `position-manager` opens a position from the fill → re-quotes it every `CHECK_INTERVAL_SECONDS` → when an exit rule triggers it publishes a **SELL** to `trade_signal`.
 5. The executor sells → publishes a SELL fill → the position is closed and removed from Redis.
 
@@ -189,7 +189,19 @@ swap failed on-chain). A failed trade never produces a fill.
 { "action": "BUY", "mint": "<TOKEN_MINT>", "stage": "execute", "status": "Failed", "code": -1, "error": "...", "signature": "<TX_SIGNATURE>", "ts": 1767225601 }
 ```
 
-`stage` is one of `order`, `price_impact`, `sign`, `execute`.
+`stage` is one of `order`, `price_impact`, `sign`, `execute`, `confirm`, `stale`.
+
+**On-chain confirmation** (`stage: "confirm"`): after Ultra accepts a trade, the executor checks it on your own RPC.
+
+| `status` | Meaning | Fill published? |
+|---|---|---|
+| — (no error) | Confirmed; token amounts come from the real balance change | ✅ |
+| `failed` | The transaction landed with an error | ❌ |
+| `dropped` | Never landed within `CONFIRM_TIMEOUT_SECONDS` | ❌ |
+| `unknown` | The RPC was down or lagging, so nobody can tell | ⚠️ yes, with `"unconfirmed": true` |
+
+`unknown` still produces a fill on purpose: Ultra reported success, so the tokens are most likely in the wallet,
+and without a fill they would sit there with no stop loss.
 </details>
 
 <details>
@@ -409,6 +421,7 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `TRADE_SIGNAL_CHANNEL` | | `trade_signal` | Input channel (falls back to `REDIS_CHANNEL`) |
 | `TRADE_FILLS_CHANNEL` | | `trade_fills` | Output channel |
 | `TRADE_ERRORS_CHANNEL` | | `trade_errors` | Failed / aborted trades |
+| `CONFIRM_TIMEOUT_SECONDS` | | `90` | Max wait for the on-chain confirmation of a trade |
 | `MAX_PRICE_IMPACT_PCT` | | `0.25` | Abort the trade above this impact |
 | `ULTRA_SLIPPAGE_BPS` | | auto | Manual slippage (0–10000) |
 | `ULTRA_PRIORITY_FEE_LAMPORTS` | | auto | Manual priority fee |
@@ -514,9 +527,9 @@ Being honest about the current state helps contributors pick what to work on:
 
 - The scanner only watches **Raydium AMM V4 `initialize2`**. Many launches now happen on Pump.fun / PumpSwap,
   Raydium CPMM / LaunchLab and Meteora, which are not covered yet.
-- The executor trusts the Ultra `/execute` status; it does not re-check the transaction through its own RPC.
+- If the executor is killed between `/execute` and the on-chain confirmation, that trade's fill is not recorded.
 - `REDIS_PASSWORD` is not wired into the Rust services yet (use a `redis://:password@host:port` URL).
-- No automated tests yet.
+- Test coverage is partial: the risk scoring (#27) and the exit rules (#28) are not covered yet.
 
 ## 🗺 Roadmap
 

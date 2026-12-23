@@ -14,6 +14,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - The dashboard replays recent history from the streams after a restart.
 
 ### Added
+- **On-chain confirmation** (#45): in live mode a fill is only recorded after
+  the transaction is confirmed on your RPC, using the token amount that really
+  moved. Failed or dropped transactions go to `trade_errors`
+  (`stage: "confirm"`). If the RPC can't answer within
+  `CONFIRM_TIMEOUT_SECONDS` (default 90), the fill is kept and marked
+  `unconfirmed`, so the position still has a stop loss.
 - `MAX_SIGNAL_AGE_SECONDS` (executor, default 30): stale trade signals are
   never executed after downtime; they go to `trade_errors` with `stage: "stale"`.
 
@@ -23,6 +29,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
   persisted across restarts (#23).
 
 ### Security
+- API keys are scrubbed from executor RPC errors before they are logged or
+  published to `trade_errors`.
 - API keys are scrubbed from risk-guard and scanner error logs (RPC client
   errors used to print the full RPC URL, including the key).
 
