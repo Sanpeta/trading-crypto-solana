@@ -1,5 +1,5 @@
-mod raydium;
 mod retry;
+mod sources;
 mod streams;
 
 use std::env;
@@ -7,19 +7,18 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use dotenv::dotenv;
-use futures_util::StreamExt;
-use log::{error, info, warn};
-use raydium::RAYDIUM_V4_PROGRAM_ID;
+use futures_util::{stream::select_all, StreamExt};
+use log::{error, info};
 use solana_client::{
     nonblocking::{pubsub_client::PubsubClient, rpc_client::RpcClient},
     rpc_config::{RpcTransactionConfig, RpcTransactionLogsConfig, RpcTransactionLogsFilter},
 };
 use solana_sdk::{
     commitment_config::CommitmentConfig,
-    pubkey::Pubkey,
     signature::Signature,
 };
 use solana_transaction_status::UiTransactionEncoding;
+use sources::Source;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -40,6 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rpc_url = env::var("SOLANA_RPC_URL").expect("SOLANA_RPC_URL não definido");
     let wss_url = env::var("SOLANA_WSS_URL").expect("SOLANA_WSS_URL não definido");
     let redis_addr = env::var("REDIS_ADDR").unwrap_or("redis://localhost:6379".to_string());
+    let sources = sources::parse(&env::var("SCANNER_SOURCES").unwrap_or_default())?;
     let bus = streams::StreamCfg::from_env();
     let out_channel = Arc::new(env::var("REDIS_CHANNEL").unwrap_or("trade_signal_raw".to_string()));
 
@@ -55,34 +55,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rpc_client = Arc::new(RpcClient::new_with_timeout(rpc_url, RPC_TIMEOUT));
     let pubsub_client = PubsubClient::new(&wss_url).await?;
 
-    // 4. Inscrever nos Logs da Raydium
-    let raydium_pubkey = Pubkey::from_str(RAYDIUM_V4_PROGRAM_ID)?;
-    
-    let (mut logs_stream, _unsubscriber) = pubsub_client
-        .logs_subscribe(
-            RpcTransactionLogsFilter::Mentions(vec![raydium_pubkey.to_string()]),
-            RpcTransactionLogsConfig {
-                commitment: Some(CommitmentConfig::processed()),
-            },
-        )
-        .await?;
-
-    info!("📡 Escutando Raydium V4...");
+    // 4. Uma inscrição por fonte, todas na mesma conexão
+    let mut subscriptions = vec![];
+    for source in sources {
+        let (stream, _unsubscribe) = pubsub_client
+            .logs_subscribe(
+                RpcTransactionLogsFilter::Mentions(vec![source.watch().to_string()]),
+                RpcTransactionLogsConfig {
+                    commitment: Some(CommitmentConfig::processed()),
+                },
+            )
+            .await?;
+        info!("📡 Escutando {}...", source.name());
+        subscriptions.push(stream.map(move |response| (source, response.value)));
+    }
+    let mut events = select_all(subscriptions);
 
     // 5. Loop Infinito
-    while let Some(response) = logs_stream.next().await {
+    while let Some((source, event)) = events.next().await {
         // a failed transaction created no pool
-        if response.value.err.is_some() {
+        if event.err.is_some() {
             continue;
         }
-        let logs = response.value.logs;
-        let signature_str = response.value.signature;
 
-        let is_initialize = logs.iter().any(|log| log.contains("initialize2"));
+        if source.may_create_pool(&event.logs) {
+            info!("🔎 [{}] Possível lançamento: {}", source.name(), event.signature);
 
-        if is_initialize {
-            info!("🔎 Possível lançamento: {}", signature_str);
-            
             let rpc = rpc_client.clone();
             // Agora podemos clonar a conexão Redis porque ela é multiplexada (thread-safe)
             let mut r_con = multiplexed_con.clone();
@@ -90,17 +88,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bus = bus.clone();
 
             tokio::spawn(async move {
-                if let Err(e) = process_new_pool(&rpc, &mut r_con, &bus, &channel, signature_str).await {
+                if let Err(e) = process_new_pool(source, &rpc, &mut r_con, &bus, &channel, event.signature).await {
                     error!("Erro no processamento: {}", scrub_secrets(&e.to_string()));
                 }
             });
         }
     }
 
-    Ok(())
+    // The process manager (docker compose) restarts the scanner.
+    Err("a conexão WebSocket com o RPC foi encerrada".into())
 }
 
 async fn process_new_pool(
+    source: Source,
     rpc: &RpcClient,
     redis: &mut redis::aio::MultiplexedConnection,
     bus: &streams::StreamCfg,
@@ -118,11 +118,14 @@ async fn process_new_pool(
         .await
         .map_err(|e| format!("pool perdido, transação {sig_str} não pôde ser lida: {e}"))?;
 
-    let Some(token) = raydium::find_new_token(&tx) else {
-        warn!("⏭️ {sig_str} não cria um pool Raydium V4 com token novo, ignorando");
-        return Ok(());
+    let token = match source.find_token(&tx) {
+        Ok(token) => token,
+        Err(reason) => {
+            info!("⏭️ [{}] {sig_str} ignorada: {reason}", source.name());
+            return Ok(());
+        }
     };
-    info!("🔥 NOVA MOEDA: {token}");
+    info!("🔥 [{}] NOVA MOEDA: {token}", source.name());
 
     #[derive(serde::Serialize)]
     struct RawSignalMsg {
@@ -134,7 +137,7 @@ async fn process_new_pool(
     let payload = serde_json::to_string(&RawSignalMsg {
         mint: token,
         sig: sig_str,
-        source: "raydium_initialize2".to_string(),
+        source: source.signal_source().to_string(),
         ts: chrono::Utc::now().timestamp(),
     })?;
     streams::publish(redis, bus, channel, &payload).await?;

@@ -41,8 +41,8 @@ gigante impossível de auditar. Aqui a proposta é outra:
 
 | | |
 |---|---|
-| 🔭 **Descoberta em tempo real** | `logsSubscribe` via WebSocket na Raydium AMM V4, detecta `initialize2` (pool novo) |
-| 🛡️ **Checagens on-chain** | Mint/freeze authority, Token-2022, concentração top-10, % da dev wallet, % de LP queimado |
+| 🔭 **Descoberta em tempo real** | `logsSubscribe` via WebSocket nas graduações da Pump.fun (PumpSwap) e nos pools novos da Raydium AMM V4; escolha com `SCANNER_SOURCES` |
+| 🛡️ **Checagens on-chain** | Mint/freeze authority, extensões perigosas de Token-2022, concentração top-10, % da dev wallet, % de LP queimado |
 | 💧 **Checagem de liquidez** | Cotação real no Jupiter Ultra para o *seu* tamanho de trade → rejeita price impact alto |
 | 📝 **Decisões auditáveis** | Toda decisão (score + motivos + métricas) vai para `trade_decisions` |
 | 🚀 **Execução via Jupiter Ultra** | `/order` → assinatura local → `/execute` (proteção MEV, slippage e priority fee automáticos) |
@@ -80,7 +80,7 @@ Os serviços conversam por **Redis Streams** com consumer groups: mensagem publi
 
 **Ciclo de vida de um trade**
 
-1. O `solana-scanner` vê um log `initialize2` da Raydium → busca a transação → publica o mint novo em `trade_signal_raw`.
+1. O `solana-scanner` vê uma graduação da Pump.fun ou um pool novo da Raydium V4 → busca a transação → publica o mint novo em `trade_signal_raw`.
 2. O `risk-guard` lê a conta do mint, holders, LP e uma cotação Jupiter → calcula o score → publica **PASS** em `trade_signal` ou **REJECT** em `trade_reject` (e sempre em `trade_decisions`).
 3. O `solana-executor` recebe o BUY → pede a ordem ao Ultra → assina localmente → executa → espera a confirmação on-chain → publica o **fill** em `trade_fills`.
 4. O `position-manager` abre a posição → recota a cada `CHECK_INTERVAL_SECONDS` → quando uma regra de saída dispara, publica **SELL** em `trade_signal`.
@@ -103,7 +103,7 @@ Cada mint começa com score `0`. É **aprovado** quando **não há falha grave**
 | Checagem | Passa | Falha | Falha grave? |
 |---|---:|---:|:---:|
 | Owner do mint é SPL Token / Token-2022 | — | −50 (para) | ✅ |
-| Token-2022 (com `ALLOW_TOKEN_2022=false`) | +2 se permitido | −40 | ✅ |
+| Token-2022 permitido por `ALLOW_TOKEN_2022` ² | +2 | −40 | ✅ |
 | `mintAuthority` revogada | +10 | −80 | ✅ |
 | `freezeAuthority` revogada | +8 | −60 | ✅ |
 | Supply > 0 | — | −30 | |
@@ -112,8 +112,13 @@ Cada mint começa com score `0`. É **aprovado** quando **não há falha grave**
 | Price impact Ultra ≤ `MAX_PRICE_IMPACT` | +8 | −35 | ✅ |
 | LP queimado ≥ `MIN_LP_LOCKED_PCT` | +10 | −5 (ou −40 com `REQUIRE_LP_LOCKED`) | se exigido |
 
-¹ Contas que guardam liquidez, e não pessoas, ficam **fora** do top-10: a authority da Raydium AMM V4
-(cofres do pool) e o incinerator, além dos owners em `EXCLUDED_HOLDER_OWNERS`. A fatia delas aparece em `metrics.pool_pct`.
+¹ Contas que guardam liquidez, e não pessoas, ficam **fora** do top-10: a authority da Raydium AMM V4 (cofres do
+pool), o pool de graduação do token na Pump.fun e o incinerator, além dos owners em `EXCLUDED_HOLDER_OWNERS`. A fatia
+delas aparece em `metrics.pool_pct`. Outros pools PumpSwap **contam** como concentração: o criador pode abrir um,
+guardar metade do supply lá e sacar depois.
+
+² Todo token atual da Pump.fun é Token-2022, então `false` rejeita todos. `safe` aceita só quando todas as extensões
+são descritivas (metadados, grupos); o resto é rejeitado, inclusive tipos desconhecidos.
 
 ## 📉 Estratégia de saída
 
@@ -193,8 +198,13 @@ Vulnerabilidades: veja [SECURITY.md](SECURITY.md).
 
 ## 🚧 Limitações conhecidas
 
-- O scanner só observa **Raydium AMM V4 `initialize2`**; Pump.fun/PumpSwap, Raydium CPMM/LaunchLab e Meteora ainda não.
-  A V4 hoje tem só cerca de **um pool novo por dia** (54 em 47 dias, até meados de dezembro de 2026): espere poucos sinais.
+- Fontes cobertas: graduações da Pump.fun (30 a 50 por hora) e Raydium AMM V4 (cerca de uma por dia), medidas em
+  dezembro de 2026. Raydium CPMM/LaunchLab, Meteora e tokens ainda na curva da Pump.fun não estão cobertos.
+- Ainda não há checagem de liquidez mínima (#57). Um token que todos já venderam pode parecer bem distribuído, porque
+  quase todo o supply voltou para o pool. É comum: de 44 graduações amostradas, 35 tinham menos de 5 SOL no pool em
+  poucas horas, contra 85 na graduação.
+- Ainda não há limite de posições abertas nem de gasto diário (#47). Com `pumpswap` ligado e `DRY_RUN=false`, cada
+  token aprovado é uma compra real de `AMOUNT_LAMPORTS`.
 - Se o executor for morto entre o `/execute` e a confirmação on-chain, o fill daquele trade não é registrado.
 - `REDIS_PASSWORD` ainda não está ligado nos serviços Rust (use `redis://:senha@host:porta`).
 - A cobertura de testes é parcial: faltam o score de risco (#27) e as regras de saída (#28).

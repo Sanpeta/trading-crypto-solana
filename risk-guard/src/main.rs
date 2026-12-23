@@ -1,4 +1,5 @@
 mod streams;
+mod token2022;
 
 use anyhow::{anyhow, Context, Result};
 use dotenvy::dotenv;
@@ -21,6 +22,7 @@ use std::{
 
 const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
 const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const USDT_MINT: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 
 // SPL Token program ids
 const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -36,6 +38,9 @@ const DEFAULT_EXCLUDED_HOLDER_OWNERS: &[&str] = &[
     INCINERATOR,
 ];
 
+const PUMPFUN_PROGRAM: &str = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
+const PUMPSWAP_PROGRAM: &str = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RawSignal {
     mint: String,
@@ -48,6 +53,7 @@ struct RawSignal {
 struct Decision {
     mint: String,
     sig: Option<String>,
+    source: Option<String>, // where the scanner saw it, e.g. "pumpswap_create_pool"
     pass: bool,
     score: i32,
     reasons: Vec<String>,
@@ -57,6 +63,7 @@ struct Decision {
 #[derive(Debug, Clone, Serialize, Default)]
 struct Metrics {
     token_program: String,
+    token_extensions: Vec<String>, // Token-2022 only
     mint_authority: Option<String>,
     freeze_authority: Option<String>,
     supply_raw: String,
@@ -97,7 +104,7 @@ struct Settings {
     jup_api_key: String,
 
     // guard rails
-    allow_token_2022: bool,
+    allow_token_2022: token2022::Policy,
     require_lp_locked: bool,
     min_lp_locked_pct: f64,
     max_top10_pct: f64,
@@ -224,7 +231,7 @@ fn load_settings() -> Result<Settings> {
         jup_base,
         jup_api_key,
 
-        allow_token_2022: env_bool("ALLOW_TOKEN_2022", false),
+        allow_token_2022: token2022::Policy::parse(&env_string("ALLOW_TOKEN_2022", "false")),
         require_lp_locked: env_bool("REQUIRE_LP_LOCKED", false),
         min_lp_locked_pct: env_f64("MIN_LP_LOCKED_PCT", 0.95),
         max_top10_pct: env_f64("MAX_TOP10_PCT", 0.35),
@@ -379,7 +386,8 @@ async fn handle_one(
         map.insert(mint.clone(), now);
     }
 
-    let decision = analyze_mint(&mint, sig_obj.sig.as_deref(), &rpc, &http, &s).await?;
+    let mut decision = analyze_mint(&mint, sig_obj.sig.as_deref(), &rpc, &http, &s).await?;
+    decision.source = sig_obj.source;
 
     // publica decisão detalhada (log/auditoria)
     let decision_json = serde_json::to_string(&decision)?;
@@ -419,6 +427,7 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
         return Ok(Decision {
             mint: mint_str.to_string(),
             sig: sig_opt.map(|s| s.to_string()),
+            source: None,
             pass: false,
             score,
             reasons,
@@ -426,11 +435,30 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
         });
     }
 
-    if is_token_2022 && !s.allow_token_2022 {
-        reasons.push("Token-2022 detectado e ALLOW_TOKEN_2022=false".to_string());
-        score -= 40;
-    } else if is_token_2022 && s.allow_token_2022 {
-        score += 2;
+    if is_token_2022 {
+        // Read even when the policy ignores it: it is part of the report.
+        let extensions = token2022::mint_extensions(&acct.data);
+        if let Ok(names) = &extensions {
+            metrics.token_extensions = names.clone();
+        }
+        let rejection = match s.allow_token_2022 {
+            token2022::Policy::AllowAll => None,
+            token2022::Policy::Reject => Some("Token-2022 detectado e ALLOW_TOKEN_2022=false".to_string()),
+            token2022::Policy::SafeOnly => match &extensions {
+                Err(e) => Some(format!("Token-2022 detectado, mas não consegui ler as extensões: {e}")),
+                Ok(names) => match token2022::dangerous(names)[..] {
+                    [] => None,
+                    ref bad => Some(format!("Token-2022 detectado com extensões perigosas: {}", bad.join(", "))),
+                },
+            },
+        };
+        match rejection {
+            Some(reason) => {
+                reasons.push(reason);
+                score -= 40;
+            }
+            None => score += 2,
+        }
     }
 
     let (mint_auth, freeze_auth, decimals_guess) = parse_mint_authorities(&acct.data)?;
@@ -466,8 +494,13 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
     let top = rpc.get_token_largest_accounts(&mint).await.context("get_token_largest_accounts")?;
     let holders = resolve_holders(rpc, &top).await?;
 
+    let graduation_pools = pumpswap_graduation_pools(&mint);
+    let graduated = holders.iter().any(|(owner, amount)| *amount > 0 && graduation_pools.contains(owner));
+
     if supply_raw > 0 {
-        let (top10_pct, pool_pct) = holder_concentration(&holders, &s.excluded_holder_owners, supply_raw);
+        let mut excluded = s.excluded_holder_owners.clone();
+        excluded.extend(graduation_pools);
+        let (top10_pct, pool_pct) = holder_concentration(&holders, &excluded, supply_raw);
         metrics.top10_pct = Some(top10_pct);
         metrics.pool_pct = Some(pool_pct);
 
@@ -551,7 +584,13 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
     }
 
     // --- 5) LP “burn/locked” (best-effort) usando a tx signature (se veio do scanner)
-    if let Some(sig_str) = sig_opt {
+    if graduated {
+        // Pump.fun burns the pool's LP tokens when the token graduates, so
+        // that liquidity can never be withdrawn. The LP mint can't show it:
+        // burning takes its supply to zero, which looks like an empty pool.
+        metrics.lp_locked_pct = Some(1.0);
+        score += 10;
+    } else if let Some(sig_str) = sig_opt {
         if let Ok(sig) = Signature::from_str(sig_str) {
             if let Ok(lp_guess) = guess_lp_mint_from_signature(rpc, &sig, mint_str).await {
                 metrics.lp_mint_guess = lp_guess.clone();
@@ -598,6 +637,7 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
     Ok(Decision {
         mint: mint_str.to_string(),
         sig: sig_opt.map(|s| s.to_string()),
+        source: None,
         pass,
         score,
         reasons,
@@ -642,6 +682,25 @@ async fn resolve_holders(
         .filter_map(|acc| token_account_owner_amount(&acc.data))
         .map(|(owner, amt)| (owner, amt as u128))
         .collect())
+}
+
+/// Where a Pump.fun token's liquidity goes when it graduates: PumpSwap pool 0,
+/// created by Pump.fun itself, one candidate per quote token.
+///
+/// Only these are treated as liquidity. Any other PumpSwap pool can be opened
+/// by the creator, who could park half the supply there and withdraw it later,
+/// so tokens in those still count as concentration.
+fn pumpswap_graduation_pools(mint: &Pubkey) -> Vec<Pubkey> {
+    let key = |k: &str| Pubkey::from_str(k).expect("constant pubkey");
+    let creator = Pubkey::find_program_address(&[b"pool-authority", mint.as_ref()], &key(PUMPFUN_PROGRAM)).0;
+    [WSOL_MINT, USDC_MINT, USDT_MINT]
+        .map(key)
+        .iter()
+        .map(|quote| {
+            let seeds: [&[u8]; 5] = [b"pool", &0u16.to_le_bytes(), creator.as_ref(), mint.as_ref(), quote.as_ref()];
+            Pubkey::find_program_address(&seeds, &key(PUMPSWAP_PROGRAM)).0
+        })
+        .collect()
 }
 
 /// Returns (top10_pct, excluded_pct) as fractions of `supply`.
@@ -874,6 +933,16 @@ mod tests {
         let (top10, pool_pct) = holder_concentration(&holders, &excluded, 1000);
         assert!((top10 - 0.15).abs() < 1e-9, "top10={top10}");
         assert!((pool_pct - 0.80).abs() < 1e-9, "pool={pool_pct}");
+    }
+
+    #[test]
+    fn graduation_pool_address_matches_mainnet() {
+        // (mint, pool) pairs read from real graduations
+        for line in include_str!("../tests/fixtures/pumpswap_pools.txt").lines() {
+            let (mint, pool) = line.split_once(' ').unwrap();
+            let pools = pumpswap_graduation_pools(&Pubkey::from_str(mint).unwrap());
+            assert!(pools.contains(&Pubkey::from_str(pool).unwrap()), "{mint}");
+        }
     }
 
     #[test]

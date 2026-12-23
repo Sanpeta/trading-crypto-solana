@@ -68,8 +68,8 @@ Most Solana trading bots are either closed-source, paid Telegram bots that hold 
 
 | | |
 |---|---|
-| 🔭 **Real-time discovery** | WebSocket `logsSubscribe` on Raydium AMM V4, detects `initialize2` (new pool) instantly |
-| 🛡️ **On-chain risk checks** | Mint/freeze authority, Token-2022, top-10 holder concentration, dev-wallet share, LP burn % |
+| 🔭 **Real-time discovery** | WebSocket `logsSubscribe` on Pump.fun graduations (PumpSwap) and new Raydium AMM V4 pools, choose with `SCANNER_SOURCES` |
+| 🛡️ **On-chain risk checks** | Mint/freeze authority, dangerous Token-2022 extensions, top-10 holder concentration, dev-wallet share, LP burn % |
 | 💧 **Liquidity check** | Real Jupiter Ultra quote for *your* trade size → rejects high price impact |
 | 📝 **Auditable decisions** | Every decision (score + reasons + metrics) published to `trade_decisions` |
 | 🚀 **Execution via Jupiter Ultra** | `/order` → local signing → `/execute` (MEV protection, auto slippage & priority fees) |
@@ -118,7 +118,7 @@ To inject a message by hand: `XADD <stream> '*' data '<json>'`. The executor dro
 
 **Lifecycle of a trade**
 
-1. `solana-scanner` sees a Raydium `initialize2` log → fetches the tx → publishes the new mint to `trade_signal_raw`.
+1. `solana-scanner` sees a Pump.fun graduation or a new Raydium V4 pool → fetches the tx → publishes the new mint to `trade_signal_raw`.
 2. `risk-guard` reads the mint account, holders, LP and a Jupiter quote → scores it → publishes **PASS** to `trade_signal` or **REJECT** to `trade_reject` (and always to `trade_decisions`).
 3. `solana-executor` receives the BUY → gets an Ultra order → signs it locally → executes → waits for the on-chain confirmation → publishes a **fill** to `trade_fills`.
 4. `position-manager` opens a position from the fill → re-quotes it every `CHECK_INTERVAL_SECONDS` → when an exit rule triggers it publishes a **SELL** to `trade_signal`.
@@ -140,7 +140,7 @@ To inject a message by hand: `XADD <stream> '*' data '<json>'`. The executor dro
 <summary><b><code>trade_signal_raw</code></b> — scanner → risk-guard</summary>
 
 ```json
-{ "mint": "<TOKEN_MINT>", "sig": "<POOL_INIT_TX_SIGNATURE>", "source": "raydium_initialize2", "ts": 1767225600 }
+{ "mint": "<TOKEN_MINT>", "sig": "<POOL_INIT_TX_SIGNATURE>", "source": "pumpswap_create_pool", "ts": 1767225600 }
 ```
 
 A plain string containing only the mint is also accepted.
@@ -211,6 +211,7 @@ and without a fill they would sit there with no stop loss.
 {
   "mint": "<TOKEN_MINT>",
   "sig": "<POOL_INIT_TX_SIGNATURE>",
+  "source": "pumpswap_create_pool",
   "pass": false,
   "score": -32,
   "reasons": ["Top10 muito concentrado: 62.10% > 35.00%"],
@@ -242,7 +243,7 @@ and without a fill they would sit there with no stop loss.
 | Check | Pass | Fail | Hard fail? |
 |---|---:|---:|:---:|
 | Mint owner is SPL Token / Token-2022 | — | −50 (stops) | ✅ |
-| Token-2022 (when `ALLOW_TOKEN_2022=false`) | +2 if allowed | −40 | ✅ |
+| Token-2022 allowed by `ALLOW_TOKEN_2022` ² | +2 | −40 | ✅ |
 | `mintAuthority` revoked | +10 | −80 | ✅ |
 | `freezeAuthority` revoked | +8 | −60 | ✅ |
 | Supply > 0 | — | −30 | |
@@ -253,8 +254,16 @@ and without a fill they would sit there with no stop loss.
 | LP burned (incinerator) ≥ `MIN_LP_LOCKED_PCT` | +10 | −5 (or −40 if `REQUIRE_LP_LOCKED`) | if required |
 
 ¹ Token accounts owned by liquidity, not by people, are **excluded** from the top-10: the Raydium AMM V4
-authority (pool vaults) and the incinerator, plus any owner listed in `EXCLUDED_HOLDER_OWNERS`. Their combined
-share is reported as `metrics.pool_pct`.
+authority (pool vaults), the token's Pump.fun graduation pool and the incinerator, plus any owner listed in
+`EXCLUDED_HOLDER_OWNERS`. Their combined share is reported as `metrics.pool_pct`. Other PumpSwap pools are **not**
+excluded: a creator can open one, park half the supply there and withdraw it later.
+
+² Every current Pump.fun token is a Token-2022 mint, so `false` rejects all of them. `safe` accepts a mint only when
+all its extensions are descriptive (metadata, groups). Anything else is rejected, including extension types this
+version doesn't know: transfer fees and hooks, permanent delegates, pausable mints… The list is in
+`metrics.token_extensions`.
+
+For graduated tokens the LP check passes: Pump.fun burns the pool's LP tokens at graduation.
 
 A mint is **approved** when there is **no hard fail** and the **score ≥ 0**. A per-mint cooldown
 (`MINT_COOLDOWN_SECS`) prevents re-analyzing the same token.
@@ -373,6 +382,7 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `SOLANA_WSS_URL` | ✅ | — | WebSocket RPC endpoint |
 | `REDIS_ADDR` | | `redis://localhost:6379` | Redis URL |
 | `REDIS_CHANNEL` | | `trade_signal_raw` | Output channel |
+| `SCANNER_SOURCES` | | `raydium_v4` | Comma-separated: `pumpswap`, `raydium_v4` (the template ships with both) |
 | `RUST_LOG` | | — | Log level (`info` recommended) |
 </details>
 
@@ -395,7 +405,7 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `MAX_TOP10_PCT` | | `0.35` | Max top-10 holder concentration (excluding pool vaults) |
 | `EXCLUDED_HOLDER_OWNERS` | | — | Extra owners to exclude from the top-10 (comma-separated) |
 | `MAX_PRICE_IMPACT` | | `0.15` | Max price impact |
-| `ALLOW_TOKEN_2022` | | `false` | Accept Token-2022 mints |
+| `ALLOW_TOKEN_2022` | | `false` | `safe` accepts only harmless extensions, `true` accepts all, `false` none (the template ships with `safe`) |
 | `REQUIRE_LP_LOCKED` | | `false` | Make the LP-burn check a hard fail |
 | `MIN_LP_LOCKED_PCT` | | `0.95` | Min share of LP held by the incinerator |
 | `DEV_WALLET_PUBKEY` | | — | Optional wallet to watch |
@@ -525,9 +535,13 @@ Found a vulnerability? See [SECURITY.md](SECURITY.md).
 
 Being honest about the current state helps contributors pick what to work on:
 
-- The scanner only watches **Raydium AMM V4 `initialize2`**, which now sees only about **one new pool a day**
-  (54 in the 47 days up to mid-December 2026), so expect very few signals until other sources land. Many launches now happen on Pump.fun / PumpSwap,
-  Raydium CPMM / LaunchLab and Meteora, which are not covered yet.
+- Sources covered: Pump.fun graduations (30 to 50 an hour) and Raydium AMM V4 (about one a day), measured in
+  December 2026. Raydium CPMM / LaunchLab, Meteora and tokens still on the Pump.fun curve are not covered yet.
+- There is no minimum-liquidity check yet (#57). A token everyone has already sold can look well distributed, since
+  most of its supply is back in the pool. This is common: of 44 graduations sampled, 35 had under 5 SOL left in the
+  pool within hours, against 85 at graduation.
+- There is no limit on open positions or daily spend yet (#47). With `pumpswap` enabled and `DRY_RUN=false`, every
+  approved token is a real buy of `AMOUNT_LAMPORTS`.
 - If the executor is killed between `/execute` and the on-chain confirmation, that trade's fill is not recorded.
 - `REDIS_PASSWORD` is not wired into the Rust services yet (use a `redis://:password@host:port` URL).
 - Test coverage is partial: the risk scoring (#27) and the exit rules (#28) are not covered yet.
@@ -550,7 +564,7 @@ Want to help? Pick a `good first issue` and comment that you are on it 🙌
 ├── Makefile                    # make setup / pull / up / logs / test …
 ├── CHANGELOG.md
 ├── .env.example                # compose-level vars (REDIS_PASSWORD)
-├── solana-scanner/             # 🦀 Raydium V4 pool listener
+├── solana-scanner/             # 🦀 new token listener (src/sources/: one file per source)
 │   ├── src/main.rs
 │   └── .env.example
 ├── risk-guard/                 # 🦀 risk scoring + Jupiter quote
