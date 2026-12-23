@@ -200,7 +200,7 @@ func fakeUltra(t *testing.T, wallet *solana.Wallet) Config {
 	}))
 	t.Cleanup(srv.Close)
 	return Config{
-		InputMint: solana.WrappedSol.String(), AmountLamports: 10_000_000, MaxPriceImpact: 0.25, JupBase: srv.URL,
+		InputMint: solana.WrappedSol.String(), AmountLamports: 10_000_000, MaxPriceImpact: 0.25, MaxSellPriceImpact: 1, JupBase: srv.URL,
 		ConfirmTimeout: 300 * time.Millisecond, ConfirmPoll: 10 * time.Millisecond,
 	}
 }
@@ -242,7 +242,7 @@ func TestLiveTradeConfirmation(t *testing.T) {
 			bus := &Bus{streams: mem, fillsCh: "fills", errorsCh: "errors"}
 			c.signal.Mint = testMint
 
-			executeUltraTrade(chain, wallet, cfg, NewUltraClient(cfg), bus, c.signal)
+			executeUltraTrade(chain, wallet, cfg, NewUltraClient(cfg), bus, noLimits(), c.signal)
 
 			if got := len(mem.out["fills"]) == 1; got != c.wantFill {
 				t.Fatalf("fill published = %v, want %v (%v)", got, c.wantFill, mem.out)
@@ -280,7 +280,7 @@ func TestDryRunNeverTouchesTheChain(t *testing.T) {
 	node := &fakeRPC{slot: 200, status: always(stConfirmed)}
 	mem := &memBus{out: map[string][]string{}}
 	executeUltraTrade(node.start(t), nil, cfg, NewUltraClient(cfg),
-		&Bus{streams: mem, fillsCh: "fills", errorsCh: "errors"}, Signal{Action: "BUY", Mint: testMint})
+		&Bus{streams: mem, fillsCh: "fills", errorsCh: "errors"}, noLimits(), Signal{Action: "BUY", Mint: testMint})
 	if node.calls != 0 {
 		t.Errorf("DRY_RUN made %d confirmation calls", node.calls)
 	}

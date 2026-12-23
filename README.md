@@ -189,7 +189,7 @@ swap failed on-chain). A failed trade never produces a fill.
 { "action": "BUY", "mint": "<TOKEN_MINT>", "stage": "execute", "status": "Failed", "code": -1, "error": "...", "signature": "<TX_SIGNATURE>", "ts": 1767225601 }
 ```
 
-`stage` is one of `order`, `price_impact`, `sign`, `execute`, `confirm`, `stale`.
+`stage` is one of `guard` (an account limit, named in `status`), `order`, `price_impact`, `sign`, `execute`, `confirm`, `stale`.
 
 **On-chain confirmation** (`stage: "confirm"`): after Ultra accepts a trade, the executor checks it on your own RPC.
 
@@ -227,6 +227,7 @@ and without a fill they would sit there with no stop loss.
     "ultra_price_impact": 0.04,
     "ultra_slippage_bps": 300,
     "ultra_fees_sol": { "signature": 0.000005, "priority": 0.0001, "rent": 0.002, "est_total_in_plus_fees": 0.012105 },
+    "liquidity_sol": 68.4,
     "lp_mint_guess": "<LP_MINT>",
     "lp_locked_pct": 0.99
   }
@@ -250,6 +251,7 @@ and without a fill they would sit there with no stop loss.
 | Top-10 holders ≤ `MAX_TOP10_PCT` ¹ | +10 | −50 | ✅ |
 | Dev wallet ≤ `MAX_DEV_WALLET_PCT` (optional) | +3 | −25 | |
 | Ultra price impact ≤ `MAX_PRICE_IMPACT` | +8 | −35 | ✅ |
+| SOL in the launch pool ≥ `MIN_LIQUIDITY_SOL` ³ | +5 | −40 | ✅ |
 | Ultra quote available | — | −10 / −3 | |
 | LP burned (incinerator) ≥ `MIN_LP_LOCKED_PCT` | +10 | −5 (or −40 if `REQUIRE_LP_LOCKED`) | if required |
 
@@ -262,6 +264,10 @@ excluded: a creator can open one, park half the supply there and withdraw it lat
 all its extensions are descriptive (metadata, groups). Anything else is rejected, including extension types this
 version doesn't know: transfer fees and hooks, permanent delegates, pausable mints… The list is in
 `metrics.token_extensions`.
+
+³ Read from the pool's SOL vault, for Pump.fun graduations and Raydium V4 pools priced in SOL. Liquidity that can't be
+measured counts as insufficient. Of 44 graduations sampled, 18 had under 2 SOL left right after graduating; the other
+26 had more than 20.
 
 For graduated tokens the LP check passes: Pump.fun burns the pool's LP tokens at graduation.
 
@@ -405,6 +411,7 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `MAX_TOP10_PCT` | | `0.35` | Max top-10 holder concentration (excluding pool vaults) |
 | `EXCLUDED_HOLDER_OWNERS` | | — | Extra owners to exclude from the top-10 (comma-separated) |
 | `MAX_PRICE_IMPACT` | | `0.15` | Max price impact |
+| `MIN_LIQUIDITY_SOL` | | `20` | Min SOL in the token's launch pool; `0` disables |
 | `ALLOW_TOKEN_2022` | | `false` | `safe` accepts only harmless extensions, `true` accepts all, `false` none (the template ships with `safe`) |
 | `REQUIRE_LP_LOCKED` | | `false` | Make the LP-burn check a hard fail |
 | `MIN_LP_LOCKED_PCT` | | `0.95` | Min share of LP held by the incinerator |
@@ -432,7 +439,11 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `TRADE_FILLS_CHANNEL` | | `trade_fills` | Output channel |
 | `TRADE_ERRORS_CHANNEL` | | `trade_errors` | Failed / aborted trades |
 | `CONFIRM_TIMEOUT_SECONDS` | | `90` | Max wait for the on-chain confirmation of a trade |
-| `MAX_PRICE_IMPACT_PCT` | | `0.25` | Abort the trade above this impact |
+| `MAX_OPEN_POSITIONS` | | `5` | Positions open at the same time; `0` disables |
+| `MAX_DAILY_SPEND_SOL` | | `1` | SOL spent on BUYs in the last 24h; `0` disables |
+| `MAX_DAILY_LOSS_SOL` | | `0.1` | Stop buying after losing this much in 24h; `0` disables |
+| `MAX_PRICE_IMPACT_PCT` | | `0.25` | Abort a BUY above this impact |
+| `MAX_SELL_PRICE_IMPACT_PCT` | | `1` | Abort a SELL above this impact (`1` = always sell) |
 | `ULTRA_SLIPPAGE_BPS` | | auto | Manual slippage (0–10000) |
 | `ULTRA_PRIORITY_FEE_LAMPORTS` | | auto | Manual priority fee |
 | `ULTRA_JITO_TIP_LAMPORTS` | | — | Jito tip (≥ 1000) |
@@ -500,6 +511,8 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `make dashboard` | Open the dashboard |
 | `make demo` / `make demo-clean` | Sample events + demo positions for the dashboard |
 | `make watch-decisions` / `make watch-trades` / `make positions` | Inspect Redis |
+| `make pause` / `make resume` | Kill switch: stop buying / buy again |
+| `make limits` / `make limits-reset` | Show / forget the purchases counted by the account limits |
 | `make lint` / `make test` | `go vet` + `cargo clippy` / `go test` + `cargo test` |
 
 ## 🖥 Running without Docker
@@ -529,6 +542,21 @@ Outside Docker, point `REDIS_ADDR` to `localhost` (`redis://localhost:6379` for 
   Never expose port 6379 publicly; set a password in production.
 - RPC URLs usually carry your API key in the query string — avoid pasting them in issues or logs.
 
+### Account limits
+
+The executor holds the key, so it has the last word on every BUY, wherever the signal came from. **SELLs are never
+limited.** The limits are on by default and survive restarts.
+
+- **Kill switch:** `make pause` stops all buying at once, `make resume` allows it again. The dashboard shows `PAUSED`.
+- **`MAX_OPEN_POSITIONS`:** a BUY takes its slot before the order is sent, so a burst of signals can't exceed it. A
+  second BUY of a token you already hold is refused.
+- **`MAX_DAILY_SPEND_SOL`:** what was spent on BUYs in the last 24h, whatever came back.
+- **`MAX_DAILY_LOSS_SOL`:** net result of the last 24h. Open positions count at their current price, or as worth
+  nothing when they can't be priced, so a token that collapses and can't be sold is not a hidden loss.
+
+If the limits can't be read, nothing is bought. A blocked BUY goes to `trade_errors` with `stage: "guard"`. Network
+fees and account rent (about 0.002 SOL per new token) are not included. Run a single executor per wallet.
+
 Found a vulnerability? See [SECURITY.md](SECURITY.md).
 
 ## 🚧 Known limitations
@@ -537,12 +565,10 @@ Being honest about the current state helps contributors pick what to work on:
 
 - Sources covered: Pump.fun graduations (30 to 50 an hour) and Raydium AMM V4 (about one a day), measured in
   December 2026. Raydium CPMM / LaunchLab, Meteora and tokens still on the Pump.fun curve are not covered yet.
-- There is no minimum-liquidity check yet (#57). A token everyone has already sold can look well distributed, since
-  most of its supply is back in the pool. This is common: of 44 graduations sampled, 35 had under 5 SOL left in the
-  pool within hours, against 85 at graduation.
-- There is no limit on open positions or daily spend yet (#47). With `pumpswap` enabled and `DRY_RUN=false`, every
-  approved token is a real buy of `AMOUNT_LAMPORTS`.
-- If the executor is killed between `/execute` and the on-chain confirmation, that trade's fill is not recorded.
+- Liquidity is checked when the token is approved, not afterwards. Most graduated tokens lose nearly all of it within
+  hours (35 of 44 sampled), so positions are exposed to a sudden drain.
+- If the executor is killed between `/execute` and the on-chain confirmation, or `/execute` never answers, that trade's
+  fill is not recorded, so its tokens have no stop loss. The money still counts against the daily spend.
 - `REDIS_PASSWORD` is not wired into the Rust services yet (use a `redis://:password@host:port` URL).
 - Test coverage is partial: the risk scoring (#27) and the exit rules (#28) are not covered yet.
 

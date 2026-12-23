@@ -12,7 +12,10 @@ use solana_client::{
 };
 use solana_commitment_config::CommitmentConfig;
 use solana_sdk::{pubkey::Pubkey, signature::Signature};
-use solana_transaction_status::{option_serializer::OptionSerializer, UiTransactionEncoding};
+use solana_transaction_status::{
+    option_serializer::OptionSerializer, EncodedConfirmedTransactionWithStatusMeta, EncodedTransaction, UiMessage,
+    UiTransactionEncoding,
+};
 use std::{
     collections::{HashMap, HashSet},
     str::FromStr,
@@ -34,12 +37,14 @@ const INCINERATOR: &str = "1nc1nerator11111111111111111111111111111111";
 // Owners whose token accounts hold liquidity, not a "whale" position.
 // They are excluded from the top-10 concentration check.
 const DEFAULT_EXCLUDED_HOLDER_OWNERS: &[&str] = &[
-    "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1", // Raydium AMM V4 authority (pool vaults)
+    RAYDIUM_V4_AUTHORITY, // pool vaults
     INCINERATOR,
 ];
 
 const PUMPFUN_PROGRAM: &str = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 const PUMPSWAP_PROGRAM: &str = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
+const ASSOCIATED_TOKEN_PROGRAM: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+const RAYDIUM_V4_AUTHORITY: &str = "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RawSignal {
@@ -74,6 +79,7 @@ struct Metrics {
     ultra_price_impact: Option<f64>,
     ultra_slippage_bps: Option<i32>,
     ultra_fees_sol: Option<FeesSol>,
+    liquidity_sol: Option<f64>, // SOL in the token's launch pool right now
     lp_mint_guess: Option<String>,
     lp_locked_pct: Option<f64>, // share held by incinerator (best-effort)
 }
@@ -110,6 +116,7 @@ struct Settings {
     max_top10_pct: f64,
     max_price_impact: f64,
     max_dev_wallet_pct: f64,
+    min_liquidity_sol: f64, // 0 = don't check
 
     excluded_holder_owners: HashSet<Pubkey>,
 
@@ -237,6 +244,7 @@ fn load_settings() -> Result<Settings> {
         max_top10_pct: env_f64("MAX_TOP10_PCT", 0.35),
         max_price_impact: env_f64("MAX_PRICE_IMPACT", 0.15),
         max_dev_wallet_pct: env_f64("MAX_DEV_WALLET_PCT", 0.03),
+        min_liquidity_sol: env_f64("MIN_LIQUIDITY_SOL", 20.0),
 
         excluded_holder_owners: parse_excluded_owners(&env_string("EXCLUDED_HOLDER_OWNERS", ""))?,
 
@@ -295,7 +303,9 @@ async fn main() -> Result<()> {
     info!("RPC: {}", redact_url(&s.rpc_url));
     info!("Raw channel: {} -> Pass: {}", s.ch_raw, s.ch_pass);
 
-    let rpc = Arc::new(RpcClient::new(s.rpc_url.clone()));
+    // `confirmed`, not the default `finalized`: that one is ~13s behind, and in
+    // that time a new pool can be created, or emptied.
+    let rpc = Arc::new(RpcClient::new_with_commitment(s.rpc_url.clone(), CommitmentConfig::confirmed()));
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
         .build()
@@ -499,7 +509,7 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
 
     if supply_raw > 0 {
         let mut excluded = s.excluded_holder_owners.clone();
-        excluded.extend(graduation_pools);
+        excluded.extend(&graduation_pools);
         let (top10_pct, pool_pct) = holder_concentration(&holders, &excluded, supply_raw);
         metrics.top10_pct = Some(top10_pct);
         metrics.pool_pct = Some(pool_pct);
@@ -584,42 +594,61 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
     }
 
     // --- 5) LP “burn/locked” (best-effort) usando a tx signature (se veio do scanner)
+    let launch_sig = sig_opt.and_then(|v| Signature::from_str(v).ok()).filter(|_| !graduated);
+    let launch_tx = match &launch_sig {
+        Some(sig) => fetch_transaction(rpc, sig).await.ok(),
+        None => None,
+    };
+
     if graduated {
         // Pump.fun burns the pool's LP tokens when the token graduates, so
         // that liquidity can never be withdrawn. The LP mint can't show it:
         // burning takes its supply to zero, which looks like an empty pool.
         metrics.lp_locked_pct = Some(1.0);
         score += 10;
-    } else if let Some(sig_str) = sig_opt {
-        if let Ok(sig) = Signature::from_str(sig_str) {
-            if let Ok(lp_guess) = guess_lp_mint_from_signature(rpc, &sig, mint_str).await {
-                metrics.lp_mint_guess = lp_guess.clone();
-                if let Some(lp_mint_str) = lp_guess.as_deref() {
-                    if let Ok(lp_locked_pct) = lp_locked_pct_incinerator(rpc, lp_mint_str).await {
-                        metrics.lp_locked_pct = Some(lp_locked_pct);
+    } else if let Some(tx) = &launch_tx {
+        metrics.lp_mint_guess = guess_lp_mint(tx, mint_str);
+        if let Some(lp_mint_str) = metrics.lp_mint_guess.as_deref() {
+            if let Ok(lp_locked_pct) = lp_locked_pct_incinerator(rpc, lp_mint_str).await {
+                metrics.lp_locked_pct = Some(lp_locked_pct);
 
-                        if lp_locked_pct >= s.min_lp_locked_pct {
-                            score += 10;
-                        } else {
-                            let msg = format!("LP não parece lockado/burned o suficiente: {:.2}% < {:.2}%",
-                                lp_locked_pct * 100.0,
-                                s.min_lp_locked_pct * 100.0
-                            );
-                            if s.require_lp_locked {
-                                reasons.push(msg);
-                                score -= 40;
-                            } else {
-                                reasons.push(format!("{msg} (REQUIRE_LP_LOCKED=false)"));
-                                score -= 5;
-                            }
-                        }
+                if lp_locked_pct >= s.min_lp_locked_pct {
+                    score += 10;
+                } else {
+                    let msg = format!("LP não parece lockado/burned o suficiente: {:.2}% < {:.2}%",
+                        lp_locked_pct * 100.0,
+                        s.min_lp_locked_pct * 100.0
+                    );
+                    if s.require_lp_locked {
+                        reasons.push(msg);
+                        score -= 40;
+                    } else {
+                        reasons.push(format!("{msg} (REQUIRE_LP_LOCKED=false)"));
+                        score -= 5;
                     }
                 }
             }
         }
-    } else if s.require_lp_locked {
+    } else if sig_opt.is_none() && s.require_lp_locked {
         reasons.push("REQUIRE_LP_LOCKED=true mas não veio sig (não deu pra checar LP)".to_string());
         score -= 20;
+    }
+
+    // --- 6) Liquidez: quanto SOL dá para tirar do pool agora
+    let sol_vaults = if graduated {
+        vec![associated_token_account(&graduation_pools[0], &Pubkey::from_str(WSOL_MINT)?)?]
+    } else {
+        launch_tx.as_ref().map(raydium_sol_vaults).unwrap_or_default()
+    };
+    metrics.liquidity_sol = smallest_vault_sol(rpc, &sol_vaults).await;
+    if s.min_liquidity_sol > 0.0 {
+        match low_liquidity(metrics.liquidity_sol, s.min_liquidity_sol) {
+            Some(reason) => {
+                reasons.push(reason);
+                score -= 40;
+            }
+            None => score += 5,
+        }
     }
 
     // --- decisão final
@@ -629,6 +658,7 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
         r.contains("Token-2022 detectado") ||
         r.contains("Top10 muito concentrado") ||
         r.contains("priceImpact alto") ||
+        r.contains("Liquidez insuficiente") ||
         (s.require_lp_locked && r.contains("LP não parece"))
     });
 
@@ -788,30 +818,77 @@ async fn dev_wallet_token_raw(rpc: &RpcClient, owner: &Pubkey, mint: &Pubkey) ->
 }
 
 
-async fn guess_lp_mint_from_signature(rpc: &RpcClient, sig: &Signature, token_mint: &str) -> Result<Option<String>> {
-    let tx = rpc
-        .get_transaction_with_config(
-            sig,
-            RpcTransactionConfig {
-                encoding: Some(UiTransactionEncoding::Json),
-                commitment: Some(CommitmentConfig::confirmed()),
-                max_supported_transaction_version: Some(1),
-            },
-        )
-        .await
-        .context("get_transaction_with_config")?;
+async fn fetch_transaction(rpc: &RpcClient, sig: &Signature) -> Result<EncodedConfirmedTransactionWithStatusMeta> {
+    let config = RpcTransactionConfig {
+        encoding: Some(UiTransactionEncoding::Json),
+        commitment: Some(CommitmentConfig::confirmed()),
+        max_supported_transaction_version: Some(1),
+    };
+    rpc.get_transaction_with_config(sig, config).await.context("get_transaction_with_config")
+}
 
+/// SOL vaults of the Raydium V4 pools a transaction touches.
+fn raydium_sol_vaults(tx: &EncodedConfirmedTransactionWithStatusMeta) -> Vec<Pubkey> {
+    let Some(meta) = &tx.transaction.meta else { return vec![] };
+    let EncodedTransaction::Json(ui_tx) = &tx.transaction.transaction else { return vec![] };
+    let UiMessage::Raw(message) = &ui_tx.message else { return vec![] };
+    let OptionSerializer::Some(balances) = &meta.post_token_balances else { return vec![] };
+
+    let mut keys: Vec<&String> = message.account_keys.iter().collect();
+    if let OptionSerializer::Some(loaded) = &meta.loaded_addresses {
+        keys.extend(loaded.writable.iter().chain(&loaded.readonly));
+    }
+    balances
+        .iter()
+        .filter(|b| b.mint == WSOL_MINT)
+        .filter(|b| matches!(&b.owner, OptionSerializer::Some(owner) if owner == RAYDIUM_V4_AUTHORITY))
+        .filter_map(|b| Pubkey::from_str(keys.get(b.account_index as usize)?).ok())
+        .collect()
+}
+
+fn associated_token_account(owner: &Pubkey, mint: &Pubkey) -> Result<Pubkey> {
+    let token_program = Pubkey::from_str(TOKEN_PROGRAM_ID)?;
+    let seeds = [owner.as_ref(), token_program.as_ref(), mint.as_ref()];
+    Ok(Pubkey::find_program_address(&seeds, &Pubkey::from_str(ASSOCIATED_TOKEN_PROGRAM)?).0)
+}
+
+/// SOL in the emptiest of these vaults; None when it can't be read. The
+/// smallest, not the sum: a launch can also swap through a large unrelated
+/// pool in the same transaction, which must not make its own look deep.
+async fn smallest_vault_sol(rpc: &RpcClient, vaults: &[Pubkey]) -> Option<f64> {
+    if vaults.is_empty() {
+        return None;
+    }
+    let accounts = rpc.get_multiple_accounts(vaults).await.ok()?;
+    let mut lowest: Option<u64> = None;
+    for account in accounts {
+        let (_, amount) = token_account_owner_amount(&account?.data)?;
+        lowest = Some(lowest.map_or(amount, |l| l.min(amount)));
+    }
+    lowest.map(|lamports| lamports as f64 / 1e9)
+}
+
+/// Why the liquidity is not enough, if so. Not knowing is not enough either.
+fn low_liquidity(liquidity_sol: Option<f64>, min_sol: f64) -> Option<String> {
+    match liquidity_sol {
+        Some(sol) if sol >= min_sol => None,
+        Some(sol) => Some(format!("Liquidez insuficiente: {sol:.2} SOL no pool < {min_sol} SOL")),
+        None => Some("Liquidez insuficiente: não consegui medir o SOL do pool (MIN_LIQUIDITY_SOL=0 desliga a checagem)".to_string()),
+    }
+}
+
+fn guess_lp_mint(tx: &EncodedConfirmedTransactionWithStatusMeta, token_mint: &str) -> Option<String> {
     let mut mints: Vec<String> = vec![];
 
-    if let Some(meta) = tx.transaction.meta {
+    if let Some(meta) = &tx.transaction.meta {
         // prefer post balances
-        if let OptionSerializer::Some(post) = meta.post_token_balances {
+        if let OptionSerializer::Some(post) = &meta.post_token_balances {
             for b in post {
-                mints.push(b.mint);
+                mints.push(b.mint.clone());
             }
-        } else if let OptionSerializer::Some(pre) = meta.pre_token_balances {
+        } else if let OptionSerializer::Some(pre) = &meta.pre_token_balances {
             for b in pre {
-                mints.push(b.mint);
+                mints.push(b.mint.clone());
             }
         }
     }
@@ -826,9 +903,9 @@ async fn guess_lp_mint_from_signature(rpc: &RpcClient, sig: &Signature, token_mi
 
     // heurística: se sobrou exatamente 1 mint além do token, é um forte candidato a LP mint
     if filtered.len() == 1 {
-        Ok(Some(filtered[0].clone()))
+        Some(filtered[0].clone())
     } else {
-        Ok(None)
+        None
     }
 }
 
@@ -943,6 +1020,32 @@ mod tests {
             let pools = pumpswap_graduation_pools(&Pubkey::from_str(mint).unwrap());
             assert!(pools.contains(&Pubkey::from_str(pool).unwrap()), "{mint}");
         }
+    }
+
+    #[test]
+    fn unknown_liquidity_is_not_enough() {
+        assert_eq!(low_liquidity(Some(68.4), 20.0), None);
+        assert_eq!(low_liquidity(Some(20.0), 20.0), None);
+        assert!(low_liquidity(Some(1.81), 20.0).unwrap().contains("1.81 SOL no pool < 20 SOL"));
+        assert!(low_liquidity(None, 20.0).unwrap().starts_with("Liquidez insuficiente"));
+    }
+
+    #[test]
+    fn sol_vault_addresses_match_mainnet() {
+        // (pool, its SOL vault) from a real graduation
+        let line = include_str!("../tests/fixtures/pumpswap_sol_vault.txt").trim();
+        let (pool, vault) = line.split_once(' ').unwrap();
+        let key = |k: &str| Pubkey::from_str(k).unwrap();
+        assert_eq!(associated_token_account(&key(pool), &key(WSOL_MINT)).unwrap(), key(vault));
+
+        // a real Raydium V4 pool creation
+        let raw = include_str!("../tests/fixtures/raydium_pool_creation.json");
+        let vault = include_str!("../tests/fixtures/raydium_pool_creation.vault.txt").trim();
+        assert_eq!(raydium_sol_vaults(&serde_json::from_str(raw).unwrap()), [key(vault)]);
+
+        // priced in USDT: there is no SOL to measure
+        let raw = include_str!("../tests/fixtures/raydium_usdt_pool_creation.json");
+        assert!(raydium_sol_vaults(&serde_json::from_str(raw).unwrap()).is_empty());
     }
 
     #[test]
