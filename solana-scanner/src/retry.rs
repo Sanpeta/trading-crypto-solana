@@ -1,4 +1,6 @@
-//! Retry with exponential backoff.
+//! Retry with exponential backoff, shared by the Rust services. Keep the copies
+//! identical: risk-guard/src/retry.rs and solana-scanner/src/retry.rs (CI fails
+//! if they differ).
 
 use std::fmt::Display;
 use std::future::Future;
@@ -31,7 +33,7 @@ where
             Err(e) => e,
         };
         if start.elapsed() + wait > backoff.give_up_after {
-            return Err(format!("{attempts} tentativas em {:.1}s, último erro: {error}", start.elapsed().as_secs_f32()));
+            return Err(format!("{attempts} attempts in {:.1}s, last error: {error}", start.elapsed().as_secs_f32()));
         }
         sleep(wait).await;
         wait = (wait * 2).min(backoff.max);

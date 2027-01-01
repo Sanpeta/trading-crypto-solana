@@ -6,6 +6,34 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **risk-guard checks that a token can be sold** (#56): it quotes the sale of
+  what it would buy and rejects tokens with no way out, or that lose more than
+  `MAX_ROUND_TRIP_LOSS` (default 15%) on the round trip.
+- **risk-guard knows who launched a Pump.fun token** (#54): it rejects creators
+  who still hold more than `MAX_DEV_WALLET_PCT` (3%) of the supply, or who
+  launched more than `MAX_CREATOR_TOKENS_24H` (1) tokens in a day. Most repeat
+  launchers drain their tokens.
+- Decisions carry `flags`, with a stable `code` and a severity (#52), plus
+  `metrics.creator`, `creator_pct`, `creator_tokens_24h` and `round_trip_loss`.
+- `REDIS_PASSWORD` in the root `.env` now protects Redis for every service, the
+  Rust ones included (#29), and the `make` targets keep working with it.
+
+### Changed
+- Analyzing a token takes about a second, half of what the same checks took one
+  after the other.
+- The dev wallet limit now rejects the token. It only cost points before, never
+  enough to matter.
+- A token without a Jupiter quote is rejected (`no_quote`) instead of losing 10
+  points. Rate limits and timeouts are retried first.
+- risk-guard messages are in English.
+- risk-guard publishes BUY signals as JSON instead of a bare mint. The executor
+  has always accepted both.
+
+### Fixed
+- RPC errors no longer make a token vanish without a decision: reads are
+  retried, and if they keep failing it is rejected with `analysis_failed`.
+
 ## [0.2.0] - 2026-12-23
 
 The bot now sees where tokens really launch, can't spend more than you allow,

@@ -40,8 +40,8 @@ impl PoolSource for PumpSwap {
     }
 
     fn find_token(&self, tx: &Tx) -> Result<String, String> {
-        let parsed = Parsed::new(tx).ok_or("formato de transação inesperado")?;
-        let (ix, data) = parsed.find(PUMPSWAP_PROGRAM, CREATE_POOL).ok_or("não cria um pool PumpSwap")?;
+        let parsed = Parsed::new(tx).ok_or("unexpected transaction format")?;
+        let (ix, data) = parsed.find(PUMPSWAP_PROGRAM, CREATE_POOL).ok_or("does not create a PumpSwap pool")?;
         let account = |n| parsed.account(ix, n).ok_or("create_pool com contas faltando");
         let (creator, base, quote) = (account(CREATOR)?, account(BASE_MINT)?, account(QUOTE_MINT)?);
 
@@ -49,12 +49,12 @@ impl PoolSource for PumpSwap {
         // creator, and it always uses index 0.
         let index = data.get(8..10).map(|b| u16::from_le_bytes([b[0], b[1]]));
         if index != Some(0) || pool_authority(base).as_deref() != Some(creator) {
-            return Err(format!("pool de {base} não veio de uma graduação da Pump.fun"));
+            return Err(format!("the pool of {base} did not come from a Pump.fun graduation"));
         }
         // Seen in 10 of 54 real graduations: the pool is priced in a worthless
         // token, usually one *named* "SOL".
         if !QUOTE_MINTS.contains(&quote) {
-            return Err(format!("{base} é cotado em {quote}, que não é SOL, USDC nem USDT (possível golpe)"));
+            return Err(format!("{base} is priced in {quote}, which is not SOL, USDC or USDT (possible scam)"));
         }
         Ok(base.to_string())
     }
@@ -82,7 +82,7 @@ mod tests {
     #[test]
     fn rejects_pools_priced_in_a_fake_sol() {
         let error = PumpSwap.find_token(&fixture!("pumpswap_fake_sol")).unwrap_err();
-        assert!(error.contains("possível golpe"), "{error}");
+        assert!(error.contains("possible scam"), "{error}");
     }
 
     #[test]
@@ -93,7 +93,7 @@ mod tests {
         let forged = raw.replace(&pool_authority(token).unwrap(), MIGRATION_ACCOUNT);
         assert_ne!(raw, forged);
         let error = PumpSwap.find_token(&serde_json::from_str(&forged).unwrap()).unwrap_err();
-        assert!(error.contains("não veio de uma graduação"), "{error}");
+        assert!(error.contains("did not come from"), "{error}");
     }
 
     #[test]

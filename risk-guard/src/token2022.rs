@@ -67,7 +67,7 @@ pub fn mint_extensions(data: &[u8]) -> Result<Vec<String>> {
         return Ok(vec![]);
     }
     if data.get(ACCOUNT_TYPE_OFFSET) != Some(&ACCOUNT_TYPE_MINT) {
-        return Err(anyhow!("conta Token-2022 não é um mint válido ({} bytes)", data.len()));
+        return Err(anyhow!("not a valid Token-2022 mint account ({} bytes)", data.len()));
     }
     let mut rest = &data[ACCOUNT_TYPE_OFFSET + 1..];
     let mut names = vec![];
@@ -77,10 +77,10 @@ pub fn mint_extensions(data: &[u8]) -> Result<Vec<String>> {
             break; // unused space
         }
         let [l0, l1, tail @ ..] = tail else {
-            return Err(anyhow!("extensão Token-2022 truncada"));
+            return Err(anyhow!("truncated Token-2022 extension"));
         };
         let len = u16::from_le_bytes([*l0, *l1]) as usize;
-        rest = tail.get(len..).ok_or_else(|| anyhow!("extensão Token-2022 truncada"))?;
+        rest = tail.get(len..).ok_or_else(|| anyhow!("truncated Token-2022 extension"))?;
         names.push(extension_name(kind));
     }
     Ok(names)
