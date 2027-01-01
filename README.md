@@ -427,7 +427,7 @@ make pull up-dry  # paper trading, whatever solana-executor/.env says
 make logs
 ```
 
-Prefer building from source? `docker compose up -d --build`. To pin a release: `TAG=0.2.0 docker compose up -d`.
+Prefer building from source? `docker compose up -d --build`. To pin a release: `TAG=0.3.0 docker compose up -d`.
 `make up` follows `DRY_RUN` in `solana-executor/.env`. Run `make` to list every command.
 
 ### 4. Watch what is happening
