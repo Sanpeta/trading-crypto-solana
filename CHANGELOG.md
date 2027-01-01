@@ -6,6 +6,26 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
+You can now follow the bot and give it orders from Telegram, see if it is making
+money, and take profits in steps. It also checks that a token can be sold back,
+and who launched it, before buying.
+
+### Upgrading from 0.2.0
+1. `git pull && make setup` creates the new `notifier/.env`; what you filled in
+   is not touched. `make doctor` then says if something is missing.
+2. Update all services together: `make pull up-dry`, or `make pull up` if you
+   trade live. Open positions and the database are kept.
+3. The filter is stricter without any change to your settings: it now rejects
+   tokens that can't be sold back, have no quote, or whose creator holds more
+   than 3% or launched another token in the last 24h. `0` in
+   `MAX_ROUND_TRIP_LOSS` or `MAX_CREATOR_TOKENS_24H` turns that check off.
+4. Trading live? The executor now closes the empty accounts of tokens it sold,
+   to get their rent back (`RECLAIM_RENT=false` turns it off).
+5. If you created your own views on top of `positions` in Postgres, drop them
+   first: that view is replaced.
+
 ### Added
 - **Telegram bot** (#64), the new `notifier` service: alerts for every trade
   with its result, buttons to buy and sell, and `/status`, `/positions`, `/pnl`,
@@ -30,7 +50,6 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `metrics.creator`, `creator_pct`, `creator_tokens_24h` and `round_trip_loss`.
 - `REDIS_PASSWORD` in the root `.env` now protects Redis for every service, the
   Rust ones included (#29), and the `make` targets keep working with it.
-
 - **Laddered take profit** (#61): `TAKE_PROFIT_LADDER=0.30:0.50,0.80:0.25`
   sells half at +30%, a quarter at +80% and lets the rest ride.
 - **Breakeven stop** (#61): `BREAKEVEN_AFTER_PCT` moves the stop to zero once
@@ -183,6 +202,7 @@ First public release.
 - The risk-guard kept failing its liquidity check when the taker wallet had
   insufficient funds; it now uses the quote Ultra still returns (#44).
 
-[Unreleased]: https://github.com/Sanpeta/trading-crypto-solana/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Sanpeta/trading-crypto-solana/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Sanpeta/trading-crypto-solana/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Sanpeta/trading-crypto-solana/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Sanpeta/trading-crypto-solana/releases/tag/v0.1.0
