@@ -80,18 +80,26 @@ func TestRentComesBackAfterSelling(t *testing.T) {
 		{"sale not confirmed", "SELL", true, "", 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
 			wallet := solana.NewWallet()
 			cfg := fakeUltra(t, wallet)
 			cfg.ReclaimRent = c.reclaim
 			node := &fakeRPC{slot: 200, status: always(c.status), accounts: tokenAccount(solana.NewWallet().PublicKey(), solana.Token2022ProgramID, 0)}
 			bus := &Bus{streams: &memBus{out: map[string][]string{}}, fillsCh: "fills", errorsCh: "errors"}
 			executeUltraTrade(node.start(t), wallet, cfg, NewUltraClient(cfg), bus, noLimits(), Signal{Action: c.action, Mint: testMint, Amount: "500"})
-			time.Sleep(150 * time.Millisecond)
-			node.mu.Lock()
-			defer node.mu.Unlock()
-			if len(node.sent) != c.want {
-				t.Errorf("sent %d transactions, want %d", len(node.sent), c.want)
+			sent := func() int {
+				node.mu.Lock()
+				defer node.mu.Unlock()
+				return len(node.sent)
+			}
+			// It runs in the background: wait for it, or make sure it doesn't come.
+			for end := time.Now().Add(10 * time.Second); sent() < c.want && time.Now().Before(end); {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if c.want == 0 {
+				time.Sleep(100 * time.Millisecond)
+			}
+			if got := sent(); got != c.want {
+				t.Errorf("sent %d transactions, want %d", got, c.want)
 			}
 		})
 	}

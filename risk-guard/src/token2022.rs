@@ -61,8 +61,8 @@ const BASE_MINT_LEN: usize = 82;
 const ACCOUNT_TYPE_OFFSET: usize = 165;
 const ACCOUNT_TYPE_MINT: u8 = 1;
 
-/// Names of the extensions in a mint account's data.
-pub fn mint_extensions(data: &[u8]) -> Result<Vec<String>> {
+/// Type and value of each extension in a mint account's data.
+fn read_extensions(data: &[u8]) -> Result<Vec<(u16, &[u8])>> {
     if data.len() == BASE_MINT_LEN {
         return Ok(vec![]);
     }
@@ -70,7 +70,7 @@ pub fn mint_extensions(data: &[u8]) -> Result<Vec<String>> {
         return Err(anyhow!("not a valid Token-2022 mint account ({} bytes)", data.len()));
     }
     let mut rest = &data[ACCOUNT_TYPE_OFFSET + 1..];
-    let mut names = vec![];
+    let mut found = vec![];
     while let [t0, t1, tail @ ..] = rest {
         let kind = u16::from_le_bytes([*t0, *t1]);
         if kind == 0 {
@@ -80,10 +80,39 @@ pub fn mint_extensions(data: &[u8]) -> Result<Vec<String>> {
             return Err(anyhow!("truncated Token-2022 extension"));
         };
         let len = u16::from_le_bytes([*l0, *l1]) as usize;
-        rest = tail.get(len..).ok_or_else(|| anyhow!("truncated Token-2022 extension"))?;
-        names.push(extension_name(kind));
+        let value = tail.get(..len).ok_or_else(|| anyhow!("truncated Token-2022 extension"))?;
+        rest = &tail[len..];
+        found.push((kind, value));
     }
-    Ok(names)
+    Ok(found)
+}
+
+/// Names of the extensions in a mint account's data.
+pub fn mint_extensions(data: &[u8]) -> Result<Vec<String>> {
+    Ok(read_extensions(data)?.into_iter().map(|(kind, _)| extension_name(kind)).collect())
+}
+
+/// Name and symbol, when the mint carries its own metadata (every current
+/// Pump.fun token does).
+pub fn name_and_symbol(data: &[u8]) -> Option<(String, String)> {
+    const TOKEN_METADATA: u16 = 19;
+    let (_, value) = read_extensions(data).ok()?.into_iter().find(|(kind, _)| *kind == TOKEN_METADATA)?;
+    // update authority, mint, then strings: length u32, bytes
+    let mut rest = value.get(64..)?;
+    let mut next = || {
+        let (len, tail) = rest.split_first_chunk::<4>()?;
+        let text = tail.get(..u32::from_le_bytes(*len) as usize)?;
+        rest = &tail[text.len()..];
+        Some(printable(&String::from_utf8_lossy(text)))
+    };
+    Some((next()?, next()?))
+}
+
+/// Anyone can name a token anything. Keeps what is safe to show: no control
+/// characters or ones that reorder the text around them, and not too long.
+fn printable(text: &str) -> String {
+    let hidden = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    text.chars().filter(|c| !hidden(*c)).take(40).collect::<String>().trim().to_string()
 }
 
 /// The extensions that are not known to be harmless.
@@ -122,6 +151,25 @@ mod tests {
         let extensions = mint_extensions(&data).unwrap();
         assert_eq!(extensions, ["MetadataPointer", "TokenMetadata"]);
         assert!(dangerous(&extensions).is_empty());
+
+        let (name, symbol) = name_and_symbol(&data).unwrap();
+        assert!(!name.is_empty() && !symbol.is_empty() && name.len() <= 40, "{name:?} {symbol:?}");
+        assert_eq!(name_and_symbol(&data[..data.len() / 2]), None);
+        assert_eq!(name_and_symbol(&[0; 82]), None);
+    }
+
+    #[test]
+    fn names_are_safe_to_show() {
+        assert_eq!(printable(" Cat\n\u{202e}gnp.exe\u{200b} "), "Catgnp.exe");
+        assert_eq!(printable(&"x".repeat(500)).len(), 40);
+        assert_eq!(printable("Gato 猫 🐈"), "Gato 猫 🐈");
+    }
+
+    #[test]
+    fn lying_lengths_are_not_read() {
+        // the "name" claims 0x07070707 bytes
+        assert_eq!(name_and_symbol(&mint_with(&[(19, 80)])), None);
+        assert_eq!(name_and_symbol(&mint_with(&[(19, 10)])), None);
     }
 
     #[test]

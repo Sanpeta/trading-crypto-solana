@@ -316,6 +316,53 @@ func TestADecisionToSellRunsOnce(t *testing.T) {
 	}
 }
 
+// Paper positions can outlive a switch to live, and the other way around.
+func TestPaperAndLivePositionsDontMix(t *testing.T) {
+	yes, no := true, false
+	for _, c := range []struct {
+		name     string
+		live     bool
+		paper    *bool
+		want     string // dry | real | none
+		ledgered bool
+	}{
+		{"paper position, live executor", true, &yes, "dry", false},
+		{"real position, live executor", true, &no, "real", true},
+		{"no idea, live executor", true, nil, "real", true},
+		{"real position, paper executor", false, &no, "none", false},
+		{"paper position, paper executor", false, &yes, "dry", true},
+		{"no idea, paper executor", false, nil, "dry", true},
+	} {
+		wallet := solana.NewWallet()
+		cfg := fakeUltra(t, wallet)
+		node := &fakeRPC{slot: 200, status: always(stConfirmed)}
+		chain := node.start(t)
+		if !c.live {
+			wallet = nil
+		}
+		mem := &memBus{out: map[string][]string{}}
+		store := &memGuardStore{trades: map[string]Trade{"x": {Mint: testMint, Cost: 1, BoughtAt: time.Now().Unix()}}}
+		executeUltraTrade(chain, wallet, cfg, NewUltraClient(cfg), &Bus{streams: mem, fillsCh: "fills", errorsCh: "errors"},
+			NewGuard(Limits{}, !c.live, store), Signal{Action: "SELL", Mint: testMint, Amount: "500", ID: "id", DryRun: c.paper})
+
+		got := "none"
+		if fills := mem.out["fills"]; len(fills) == 1 {
+			if got = "real"; strings.Contains(fills[0], `"dryRun":true`) {
+				got = "dry"
+			}
+		}
+		if got != c.want || (got == "none") != (len(mem.out["errors"]) == 1) || store.sold["id"] != (got != "none") {
+			t.Errorf("%s: sold %s, want %s (%v)", c.name, got, c.want, mem.out)
+		}
+		if (node.calls > 0) != (c.want == "real") {
+			t.Errorf("%s: %d calls to the chain", c.name, node.calls)
+		}
+		if closed := store.trades["x"].ClosedAt != 0; closed != c.ledgered {
+			t.Errorf("%s: in the ledger of this mode: %v", c.name, closed)
+		}
+	}
+}
+
 func TestExpiredTradesArePruned(t *testing.T) {
 	store := &memGuardStore{trades: map[string]Trade{
 		"old-closed":    {Mint: "A", BoughtAt: ago(30 * time.Hour), ClosedAt: ago(25 * time.Hour)},

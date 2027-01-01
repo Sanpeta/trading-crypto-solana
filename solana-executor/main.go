@@ -31,6 +31,7 @@ type Signal struct {
 	Amount string `json:"amount,omitempty"` // token base units, required for a SELL
 	Reason string `json:"reason,omitempty"` // why, copied to the fill
 	ID     string `json:"id,omitempty"`     // the same for every retry of one decision to sell
+	DryRun *bool  `json:"dryRun,omitempty"` // SELL: is the position a paper one? nil = same as the executor
 }
 
 type FillEvent struct {
@@ -54,7 +55,7 @@ type FillEvent struct {
 type ErrorEvent struct {
 	Action    string `json:"action"`
 	Mint      string `json:"mint"`
-	Stage     string `json:"stage"` // guard | order | price_impact | sign | execute | confirm | stale
+	Stage     string `json:"stage"` // guard | mode | order | price_impact | sign | execute | confirm | stale
 	Status    string `json:"status,omitempty"`
 	Code      *int   `json:"code,omitempty"`
 	Error     string `json:"error"`
@@ -174,6 +175,8 @@ func main() {
 	streams := NewStreams(rdb)
 	bus := &Bus{streams: streams, fillsCh: fillsCh, errorsCh: errorsCh}
 
+	go heartbeat(rdb, wallet == nil)
+
 	guard := NewGuard(limits, wallet == nil, newRedisGuardStore(rdb, wallet == nil))
 	log.Printf("🛡️ Limits: %s", limits.Describe())
 	if limits.MaxDailySpend > 0 && cfg.AmountLamports > limits.MaxDailySpend {
@@ -203,6 +206,23 @@ func main() {
 		go executeUltraTrade(chain, wallet, cfg, ultra, bus, guard, sig)
 	})
 	log.Fatalf("❌ signals consumer stopped: %v", err)
+}
+
+// modeKey says that the executor is running, and if it trades real money.
+const modeKey = "executor:mode"
+
+// heartbeat keeps modeKey alive while the process is.
+func heartbeat(rdb *redis.Client, dryRun bool) {
+	mode := "live"
+	if dryRun {
+		mode = "dry"
+	}
+	for {
+		if err := rdb.Set(ctx, modeKey, mode, 45*time.Second).Err(); err != nil {
+			log.Printf("⚠️ heartbeat: %v", err)
+		}
+		time.Sleep(15 * time.Second)
+	}
 }
 
 // stale reports whether a signal is older than maxAge (0 disables the check).
@@ -604,6 +624,18 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 	// 0) LIMITS: a BUY reserves its slot and its money before anything else.
 	// `outcome` follows how far the trade got.
 	outcome, maxImpact := NothingBought, cfg.MaxSellPriceImpact
+	// Positions outlive a change between paper and live. A paper one must never
+	// be sold for real, nor a real one only on paper.
+	paper := wallet == nil
+	if action == "SELL" && sig.DryRun != nil && *sig.DryRun != paper {
+		if paper {
+			log.Printf("🛑 %s is a real position and the executor is in DRY_RUN: not sold", tokenMint)
+			bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "mode", Error: "a real position can't be sold while the executor runs in DRY_RUN"})
+			return
+		}
+		log.Printf("🧪 %s is a paper position: simulating its sale", tokenMint)
+		paper = true
+	}
 	if action == "SELL" && guard.AlreadySold(context.Background(), sig.ID) {
 		log.Printf("⏭️ SELL %s already done, this is a late retry", tokenMint)
 		return
@@ -626,7 +658,7 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 
 	log.Printf("🧾 Ultra /order (%s) input=%s output=%s amount=%s ...", action, inputMint, outputMint, amount)
 	taker := ""
-	if wallet != nil {
+	if !paper {
 		taker = wallet.PublicKey().String()
 	}
 	order, err := ultra.GetOrder(ctxOrder, cfg, taker, inputMint, outputMint, amount)
@@ -645,12 +677,16 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 	}
 
 	// DRY_RUN stops here and takes the quote as the fill
-	if wallet == nil {
+	if paper {
 		fill := buildDryRunFill(order, action, tokenMint, time.Now())
 		log.Printf("🧪 [DRY] %s simulated in %v | in=%s out=%s usdIn=%.4f usdOut=%.4f",
 			action, time.Since(start), fill.InAmount, fill.OutAmount, fill.InUsdValue, fill.OutUsdValue)
 		outcome, bought, fill.Reason = Bought, fill.OutAmount, sig.Reason
-		recordSale(guard, fill, sig.ID)
+		if wallet == nil {
+			recordSale(guard, fill, sig.ID)
+		} else {
+			guard.MarkSold(context.Background(), sig.ID) // the live limits know nothing about it
+		}
 		bus.Fill(fill)
 		return
 	}

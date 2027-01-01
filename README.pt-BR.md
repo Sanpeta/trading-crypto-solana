@@ -94,6 +94,7 @@ Os serviços conversam por **Redis Streams** com consumer groups: mensagem publi
 | `position-manager` | Go | `trade_fills` | `trade_signal` (SELL) | ❌ |
 | `dashboard` | Go | `trade_decisions`, `trade_fills`, `trade_errors`, `pos:*` | web em `127.0.0.1:8080` | ❌ |
 | `recorder` | Go | todos os streams, `pos:*` | Postgres | ❌ |
+| `notifier` | Go | `trade_decisions`, `trade_fills`, `trade_errors`, `pos:*` | Telegram, `trade_signal` (seus toques) | ❌ |
 
 Os formatos JSON de cada canal estão em [Message contracts](README.md#-message-contracts-redis).
 
@@ -173,6 +174,26 @@ outra regra vender. As partes são do total comprado.
 
 Uma venda que falha é reenviada depois de 2, 4, 8… segundos, até `SELL_RETRY_SECONDS`. Cada decisão de venda tem um id,
 e o executor nunca executa a mesma duas vezes.
+
+## 💬 Telegram
+
+1. Fale com o [@BotFather](https://t.me/BotFather), mande `/newbot` e coloque o token em `notifier/.env`, em `TELEGRAM_BOT_TOKEN`.
+2. Rode `docker compose up -d notifier` e mande `/start` para o seu bot. Ele responde com o seu chat id.
+3. Coloque o id em `TELEGRAM_CHAT_ID` e rode `docker compose up -d notifier` de novo.
+
+| Comando | O que faz |
+|---|---|
+| `/status` | Simulação ou real, pausado ou não, posições abertas, quando o último token foi analisado |
+| `/positions` | Cada posição aberta com o resultado, e botões para vender metade ou tudo |
+| `/pnl` | Resultado das operações fechadas nas últimas 24 horas |
+| `/pause` · `/resume` | Para de comprar, volta a comprar. As posições seguem sendo cuidadas |
+
+**Para você decidir:** com `AUTO_BUY=false` em `risk-guard/.env`, os tokens aprovados são só anunciados, com um botão
+**Buy**, em vez de comprados. O botão vale por 5 minutos.
+
+Só os ids em `TELEGRAM_ALLOWED_USERS` podem dar ordens (só você, num chat privado). Com dinheiro real, toda ordem pede um
+segundo toque, e os limites da conta continuam valendo. O que foi enviado com o bot desligado é ignorado quando ele
+volta, menos o `/pause`. O bot nunca vê a chave da carteira.
 
 ## 🚀 Como rodar
 

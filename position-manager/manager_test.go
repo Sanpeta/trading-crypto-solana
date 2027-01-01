@@ -86,7 +86,7 @@ func TestLadderFromBuyToClose(t *testing.T) {
 		t.Fatalf("+20%%: %v", got)
 	}
 	got := b.tick(2*time.Second, 13)
-	if len(got) != 1 || got[0].Amount != "500" || got[0].Reason != "take_profit" || got[0].ID == "" {
+	if len(got) != 1 || got[0].Amount != "500" || got[0].Reason != "take_profit" || got[0].ID == "" || !got[0].DryRun {
 		t.Fatalf("+30%%: %+v", got)
 	}
 	first := got[0].ID

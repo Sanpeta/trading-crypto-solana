@@ -40,6 +40,7 @@ Detect new pools in real time → run on-chain risk checks → execute through J
 - [Message contracts (Redis)](#-message-contracts-redis)
 - [Risk engine](#-risk-engine)
 - [Exit strategy](#-exit-strategy)
+- [Telegram](#-telegram)
 - [Quick start](#-quick-start)
 - [Paper trading (DRY_RUN)](#-paper-trading-dry_run)
 - [Configuration reference](#-configuration-reference)
@@ -69,16 +70,17 @@ Most Solana trading bots are either closed-source, paid Telegram bots that hold 
 | | |
 |---|---|
 | 🔭 **Real-time discovery** | WebSocket `logsSubscribe` on Pump.fun graduations (PumpSwap) and new Raydium AMM V4 pools, choose with `SCANNER_SOURCES` |
-| 🛡️ **On-chain risk checks** | Mint/freeze authority, dangerous Token-2022 extensions, top-10 holder concentration, dev-wallet share, LP burn % |
-| 💧 **Liquidity check** | Real Jupiter Ultra quote for *your* trade size → rejects high price impact |
+| 🛡️ **On-chain risk checks** | Mint/freeze authority, dangerous Token-2022 extensions, top-10 concentration, LP burn %, and who launched the token: how much they hold and how many others they launched |
+| 💧 **Liquidity check** | SOL in the pool, and real Jupiter quotes for *your* trade size, both ways: a token you can't sell back is rejected |
 | 📝 **Auditable decisions** | Every decision (score + reasons + metrics) published to `trade_decisions` |
 | 🚀 **Execution via Jupiter Ultra** | `/order` → local signing → `/execute` (MEV protection, auto slippage & priority fees) |
 | 🧪 **Paper trading** | `DRY_RUN=true` (the default in the templates): real quotes, simulated fills, **nothing is signed** |
-| 📈 **Position management** | Take profit, stop loss, trailing stop and max hold time, marked to market every N seconds |
+| 📈 **Position management** | Take profit (all at once or in steps), stop loss, breakeven and trailing stops, max hold time |
 | 📊 **Live dashboard** | Read-only web UI at `localhost:8080`: open positions with live PnL, every risk decision and trade, streamed over SSE |
+| 💬 **Telegram** | Alerts for every trade, buttons to buy and sell, and commands like `/pause`. Only the people you list can give orders |
 | 📼 **Permanent record** | Every signal, decision and trade in Postgres. `make report` shows your results, and what happened to approved **and** rejected tokens |
 | ♻️ **Crash-safe state** | Open positions persisted in Redis (`positions`, `pos:<mint>`) and reloaded on restart |
-| 🐳 **One command to run** | `docker compose up` — Redis, Postgres and 6 services |
+| 🐳 **One command to run** | `docker compose up` — Redis, Postgres and 7 services |
 
 ## 🏗 Architecture
 
@@ -100,6 +102,9 @@ flowchart LR
     R -- "trade_signal (BUY)" --> E
     X["📼 recorder<br/><sub>Go · read-only</sub>"] --> PG[(Postgres)]
     R -. every stream .-> X
+    N["💬 notifier<br/><sub>Go · Telegram</sub>"] -- "trade_signal (your taps)" --> E
+    R -. trade_decisions .-> N
+    E -. "trade_fills / trade_errors" .-> N
     R -. trade_decisions .-> D["📊 dashboard<br/><sub>Go · read-only</sub>"]
     E -. "trade_fills / trade_errors" .-> D
     E -- trade_fills --> P
@@ -137,6 +142,7 @@ To inject a message by hand: `XADD <stream> '*' data '<json>'`. The executor dro
 | [`position-manager`](position-manager/main.go) | Go | `trade_fills` | `trade_signal` (SELL) | ❌ |
 | [`dashboard`](dashboard/main.go) | Go | `trade_decisions`, `trade_fills`, `trade_errors`, `pos:*` | web UI on `127.0.0.1:8080` | ❌ |
 | [`recorder`](recorder/main.go) | Go | every stream, `pos:*` | Postgres | ❌ |
+| [`notifier`](notifier/main.go) | Go | `trade_decisions`, `trade_fills`, `trade_errors`, `pos:*` | Telegram, `trade_signal` (your taps) | ❌ |
 
 ## 📨 Message contracts (Redis)
 
@@ -158,8 +164,9 @@ A plain string containing only the mint is also accepted.
 { "action": "BUY", "mint": "<TOKEN_MINT>", "source": "risk-guard" }
 
 // SELL — amount is in token base units (required), all of it or a part
-// reason: copied to the fill · id: a retry with the same id is never sold twice (both optional)
-{ "action": "SELL", "mint": "<TOKEN_MINT>", "amount": "813498", "reason": "take_profit", "id": "<TOKEN_MINT>:1767225601:813498" }
+// Optional: reason is copied to the fill; an id is never sold twice; dryRun says if the position is a paper one
+{ "action": "SELL", "mint": "<TOKEN_MINT>", "amount": "813498", "reason": "take_profit",
+  "id": "<TOKEN_MINT>:1767225601:813498", "dryRun": false }
 ```
 </details>
 
@@ -192,7 +199,7 @@ swap failed on-chain). A failed trade never produces a fill.
 { "action": "BUY", "mint": "<TOKEN_MINT>", "stage": "execute", "status": "Failed", "code": -1, "error": "...", "signature": "<TX_SIGNATURE>", "ts": 1767225601 }
 ```
 
-`stage` is one of `guard` (an account limit, named in `status`), `order`, `price_impact`, `sign`, `execute`, `confirm`, `stale`.
+`stage` is one of `guard` (an account limit, named in `status`), `mode` (a real position while in `DRY_RUN`), `order`, `price_impact`, `sign`, `execute`, `confirm`, `stale`.
 
 **On-chain confirmation** (`stage: "confirm"`): after Ultra accepts a trade, the executor checks it on your own RPC.
 
@@ -216,11 +223,14 @@ and without a fill they would sit there with no stop loss.
   "sig": "<POOL_INIT_TX_SIGNATURE>",
   "source": "pumpswap_create_pool",
   "pass": false,
+  "auto_buy": true,
   "score": -32,
   "blocked_by": ["top10"],
   "flags": [{ "code": "top10", "severity": "critical", "message": "Top 10 holders have 62.10% > 35.00%" }],
   "reasons": ["Top 10 holders have 62.10% > 35.00%"],
   "metrics": {
+    "name": "<TOKEN_NAME>",
+    "symbol": "<SYMBOL>",
     "token_program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
     "mint_authority": null,
     "freeze_authority": null,
@@ -345,10 +355,37 @@ With `TAKE_PROFIT_LADDER=0.30:0.50,0.80:0.25`, half is sold at +30% and another 
 until one of the other rules sells it. The shares are of the amount originally bought.
 
 After a partial sale, `entry_usd` is the cost of what is left, so `pnl` keeps its meaning. Every fill carries a `reason`
-(`max_hold`, `stop_loss`, `breakeven`, `take_profit`, `trailing_stop`), which the recorder keeps.
+(`max_hold`, `stop_loss`, `breakeven`, `take_profit`, `trailing_stop`, or `manual` from Telegram), which the recorder keeps.
 
 A SELL that fails is sent again after 2, 4, 8… seconds, up to `SELL_RETRY_SECONDS`. One whose result is unknown waits
 the full time. Each decision to sell has an id, and the executor never carries out the same one twice.
+
+## 💬 Telegram
+
+1. Talk to [@BotFather](https://t.me/BotFather), send `/newbot`, and put the token in `notifier/.env` as `TELEGRAM_BOT_TOKEN`.
+2. `docker compose up -d notifier`, then send `/start` to your bot. It answers with your chat id.
+3. Put that in `TELEGRAM_CHAT_ID` and run `docker compose up -d notifier` again.
+
+| Command | What it does |
+|---|---|
+| `/status` | Paper or live, paused or not, open positions, when the last token was analyzed |
+| `/positions` | Every open position with its PnL, and buttons to sell half or all of it |
+| `/pnl` | Result of the trades closed in the last 24 hours |
+| `/pause` · `/resume` | Stop buying, buy again. Positions are still managed while paused |
+
+**Deciding yourself:** set `AUTO_BUY=false` in `risk-guard/.env`. Approved tokens are then announced with a **Buy** button
+instead of being bought. The button works for 5 minutes, because after that the analysis says little about the token.
+
+How it is kept safe:
+
+- Only the ids in `TELEGRAM_ALLOWED_USERS` can use commands and buttons (just you, in a private chat). In a group nobody
+  can until you list them.
+- With real money, every order asks for a second tap.
+- Orders go through the executor like any other, so the [account limits](#account-limits) apply. The bot never sees the
+  wallet key.
+- Commands and taps sent while the bot was offline are ignored when it comes back, except `/pause`.
+- Whoever has the bot token can read your alerts and send you messages as the bot, but can't trade: orders are only
+  accepted from the ids you listed, and those come from Telegram.
 
 ## 🚀 Quick start
 
@@ -476,6 +513,7 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `EXCLUDED_HOLDER_OWNERS` | | — | Extra owners to exclude from the top-10 (comma-separated) |
 | `MAX_PRICE_IMPACT` | | `0.15` | Max price impact |
 | `MIN_LIQUIDITY_SOL` | | `20` | Min SOL in the token's launch pool; `0` disables |
+| `AUTO_BUY` | | `true` | `false` only announces approved tokens; buying is up to you ([Telegram](#-telegram)) |
 | `ALLOW_TOKEN_2022` | | `false` | `safe` accepts only harmless extensions, `true` accepts all, `false` none (the template ships with `safe`) |
 | `REQUIRE_LP_LOCKED` | | `false` | Make the LP-burn check a hard fail |
 | `MIN_LP_LOCKED_PCT` | | `0.95` | Min share of LP held by the incinerator |
@@ -572,6 +610,18 @@ Tables: `tokens`, `decisions`, `price_checks`, `trades`, `trade_errors`, `price_
 | `TRAIL_DROP_PCT` | | `0.06` | Drop from peak that triggers the sell |
 | `CHECK_INTERVAL_SECONDS` | | `2` | Mark-to-market interval |
 | `SELL_RETRY_SECONDS` | | `30` | Longest wait before sending a SELL again |
+</details>
+
+<details>
+<summary><b>notifier</b></summary>
+
+| Variable | Required | Default | Description |
+|---|:---:|---|---|
+| `TELEGRAM_BOT_TOKEN` | | — | From @BotFather. Empty = Telegram off |
+| `TELEGRAM_CHAT_ID` | | — | Where alerts go (`/start` tells you yours) |
+| `TELEGRAM_ALLOWED_USERS` | | the chat above, if private | User ids that may use commands and buttons |
+| `REDIS_ADDR` / `REDIS_PASSWORD` / `REDIS_DB` | | `redis://localhost:6379` | Redis |
+| `TRADE_*_CHANNEL` | | as above | Streams to read, and where orders are sent |
 </details>
 
 <details>
@@ -691,7 +741,8 @@ Want to help? Pick a `good first issue` and comment that you are on it 🙌
 ├── position-manager/           # 🐹 TP/SL/trailing/max-hold
 │   ├── main.go
 │   └── .env.example
-├── recorder/                   # 🐹 permanent record in Postgres + filter report
+├── recorder/                   # 🐹 permanent record in Postgres + reports
+├── notifier/                   # 🐹 Telegram alerts, commands and orders
 ├── dashboard/                  # 🐹 read-only live web UI (SSE)
 │   ├── main.go
 │   └── web/index.html
