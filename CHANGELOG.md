@@ -60,6 +60,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
   has always accepted both.
 
 ### Fixed
+- The executor refused every order that needs another signature besides ours:
+  the ones where Jupiter pays the fee, or a market maker takes part. A wallet
+  with almost no SOL left could not sell.
 - After switching between paper and live with positions open, the executor tried
   to sell paper positions for real, and closed real ones only on paper.
 - When Jupiter's `/execute` didn't answer, the executor gave up on a trade that
