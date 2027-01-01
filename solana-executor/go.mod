@@ -3,7 +3,7 @@ module github.com/Sanpeta/trading-crypto-solana
 go 1.26.0
 
 require (
-	github.com/gagliardetto/solana-go v1.26.0
+	github.com/gagliardetto/solana-go v1.27.0
 	github.com/joho/godotenv v1.5.1
 	github.com/redis/go-redis/v9 v9.24.1
 )
