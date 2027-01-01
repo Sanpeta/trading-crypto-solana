@@ -3,7 +3,7 @@
 # and settings that don't work together. Changes nothing, and never prints a
 # key. Exits with 1 if something would not work.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 . scripts/env.sh
 
 problems=0

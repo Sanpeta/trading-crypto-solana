@@ -1,6 +1,8 @@
+# shellcheck shell=bash
 # Shared by setup.sh and doctor.sh. Reads and writes .env files the way docker
 # compose understands them. Works with the bash 3.2 that macOS ships.
 
+# shellcheck disable=SC2034 # used by the scripts that read this file
 SERVICES="solana-scanner risk-guard solana-executor position-manager dashboard recorder notifier"
 
 # get <file> <key>: the value, without quotes around it
