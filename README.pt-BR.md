@@ -135,10 +135,21 @@ venda real, então isso não pega um token que bloqueia só algumas carteiras.
 
 Um token que não pôde ser lido depois de várias tentativas é rejeitado com `analysis_failed`: todo token tem decisão.
 
+### Está dando dinheiro?
+
+O `make report` (ou `make report DAYS=30`) começa pelo resultado das operações, com simuladas e reais separadas, no
+total e por motivo de saída e fonte: quanto rendeu, quantas ganharam, média, mediana, melhor e pior, a maior queda do
+acumulado e o tempo médio de cada posição.
+
+Posições ainda abertas, ou vendidas só em parte, aparecem na contagem mas não têm resultado. As cotações já incluem
+taxas de swap e impacto no preço; os custos de rede são descontados à parte (0,00002 SOL por posição). A simulação
+executa no preço cotado, e uma operação real pode sair pior quando o preço se move rápido: **espere resultados reais
+abaixo dos simulados.**
+
 ### O filtro está acertando?
 
 O `recorder` grava tudo no Postgres e continua acompanhando cada token analisado, **inclusive os rejeitados**: salva o
-preço 1m, 5m, 15m, 1h, 6h e 24h depois da decisão. O `make report` (ou `make report DAYS=30`) mostra:
+preço 1m, 5m, 15m, 1h, 6h e 24h depois da decisão. A segunda metade do `make report` mostra:
 
 - o que aconteceu com os tokens aprovados, ao lado dos rejeitados;
 - para os barrados por um **único** filtro, o que aquele filtro deixou de fora. Se a maioria subiu, ele está rígido demais.
@@ -241,7 +252,7 @@ já vêm ligados e sobrevivem a restarts; `0` desliga cada um.
 - **`MAX_DAILY_LOSS_SOL`** (0.1): resultado líquido das últimas 24h. Posições abertas contam pelo preço atual, ou como
   zero quando não dá para cotar.
 
-Se não der para ler os limites, nada é comprado. Taxas de rede e aluguel de conta (cerca de 0,002 SOL por token novo)
+Se não der para ler os limites, nada é comprado. Taxas de rede e aluguel de conta (cerca de 0,0008 SOL por token, devolvido depois da venda)
 não entram na conta. Rode um único executor por carteira.
 
 ## 🚧 Limitações conhecidas

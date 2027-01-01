@@ -72,7 +72,7 @@ limits: ## Show the purchases counted by the account limits
 limits-reset: ## Forget those purchases (e.g. after selling by hand)
 	$(REDIS_CLI) DEL guard:trades guard:trades:dry
 
-report: ## Is the risk filter choosing well? (DAYS=7)
+report: ## How the trades went, and is the risk filter choosing well? (DAYS=7)
 	@docker exec recorder recorder report -days $(DAYS)
 
 psql: ## Open the database with everything that was recorded

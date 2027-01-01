@@ -262,6 +262,9 @@ type Config struct {
 	PriorityFeeLamports *uint64
 	JitoTipLamports     *uint64
 
+	// Close token accounts once they are empty, to get their rent back
+	ReclaimRent bool
+
 	// On-chain confirmation after /execute
 	ConfirmTimeout time.Duration
 	ConfirmPoll    time.Duration
@@ -327,6 +330,8 @@ func mustLoadConfig() Config {
 
 		ExcludeRouters: get("ULTRA_EXCLUDE_ROUTERS"),
 		ExcludeDexes:   get("ULTRA_EXCLUDE_DEXES"),
+
+		ReclaimRent: envBool("RECLAIM_RENT", true),
 
 		ConfirmTimeout: time.Duration(max(envInt("CONFIRM_TIMEOUT_SECONDS", 90), 1)) * time.Second,
 		ConfirmPoll:    time.Second,
@@ -735,6 +740,9 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 	}
 	fill.Ts = time.Now().Unix()
 	bus.Fill(*fill)
+	if action == "SELL" && !fill.Unconfirmed {
+		go afterSale(chain, wallet, tokenMint, cfg)
+	}
 }
 
 // recordSale updates the limits' ledger when the fill is a SELL, and remembers
