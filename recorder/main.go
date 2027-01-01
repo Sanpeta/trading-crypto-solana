@@ -2,7 +2,8 @@
 // goes through the event bus, and follows the price of every analyzed token.
 //
 //	recorder                    record (what the container runs)
-//	recorder report [-days 7]   print whether the risk filter is choosing well
+//	recorder report [-days 7]   print how the trades went, and whether the risk
+//	                            filter is choosing well
 //
 // It only reads from Redis and has no trading controls.
 package main
@@ -10,6 +11,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -80,10 +82,17 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "report" {
 		flags := flag.NewFlagSet("report", flag.ExitOnError)
 		days := flags.Int("days", 7, "how many days to look back")
+		costs := flags.Float64("costs", defaultCosts, "network costs per position, in SOL")
+		asJSON := flags.Bool("json", false, "print only the trading results, as JSON")
 		_ = flags.Parse(os.Args[2:])
 		s, err := openStore(ctx)
-		if err == nil {
-			err = s.Report(ctx, os.Stdout, *days)
+		if err == nil && *asJSON {
+			err = s.WriteJSON(ctx, os.Stdout, *days, *costs)
+		} else if err == nil {
+			if err = s.TradingReport(ctx, os.Stdout, *days, *costs); err == nil {
+				fmt.Println()
+				err = s.Report(ctx, os.Stdout, *days)
+			}
 		}
 		if err != nil {
 			log.Fatal(err)

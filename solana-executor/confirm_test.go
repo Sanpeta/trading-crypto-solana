@@ -26,6 +26,9 @@ type fakeRPC struct {
 	slot   uint64
 	status func(call int) string
 	tx     string // raw getTransaction result ("null" when empty)
+	// token accounts of the wallet (raw JSON), and the transactions it sent
+	accounts string
+	sent     []*solana.Transaction
 }
 
 func (f *fakeRPC) start(t *testing.T) chainRPC {
@@ -62,6 +65,20 @@ func (f *fakeRPC) start(t *testing.T) chainRPC {
 			if f.tx != "" {
 				result = f.tx
 			}
+		case "getTokenAccountsByOwner":
+			result = `{"context":{"slot":1},"value":[` + f.accounts + `]}`
+		case "getLatestBlockhash":
+			result = `{"context":{"slot":1},"value":{"blockhash":"` + solana.Hash{5}.String() + `","lastValidBlockHeight":9}}`
+		case "sendTransaction":
+			tx, err := solana.TransactionFromBase64(req.Params[0].(string))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			f.mu.Lock()
+			f.sent = append(f.sent, tx)
+			f.mu.Unlock()
+			result = `"` + tx.Signatures[0].String() + `"`
 		}
 		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, id, result)
 	}))

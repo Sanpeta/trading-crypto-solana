@@ -26,6 +26,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - **Partial sells** (#60), from the signal to the account limits, the dashboard
   and the recorder. The `positions` view now adds up every sale of a position.
 - Fills carry a `reason`, and the recorder keeps it.
+- **Trading report** (#62): `make report` now starts with the result of the
+  closed positions after network costs, paper and live apart, by exit reason
+  and by source. `recorder report -json` is for other programs.
+- **Rent comes back** (live only): after selling all of a token, the executor
+  closes its empty account and recovers about 0.0008 SOL, 8% of a 0.01 SOL
+  trade. `RECLAIM_RENT=false` turns it off.
 
 ### Changed
 - A SELL that failed is retried after 2s (then 4, 8…) instead of 30s. A stop

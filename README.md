@@ -76,7 +76,7 @@ Most Solana trading bots are either closed-source, paid Telegram bots that hold 
 | 🧪 **Paper trading** | `DRY_RUN=true` (the default in the templates): real quotes, simulated fills, **nothing is signed** |
 | 📈 **Position management** | Take profit, stop loss, trailing stop and max hold time, marked to market every N seconds |
 | 📊 **Live dashboard** | Read-only web UI at `localhost:8080`: open positions with live PnL, every risk decision and trade, streamed over SSE |
-| 📼 **Permanent record** | Every signal, decision and trade in Postgres. `make report` shows what happened to approved **and** rejected tokens |
+| 📼 **Permanent record** | Every signal, decision and trade in Postgres. `make report` shows your results, and what happened to approved **and** rejected tokens |
 | ♻️ **Crash-safe state** | Open positions persisted in Redis (`positions`, `pos:<mint>`) and reloaded on restart |
 | 🐳 **One command to run** | `docker compose up` — Redis, Postgres and 6 services |
 
@@ -300,10 +300,27 @@ A token that can't be read after several tries is rejected with `analysis_failed
 A mint is **approved** when there is **no hard fail** and the **score ≥ 0**. A per-mint cooldown
 (`MINT_COOLDOWN_SECS`) prevents re-analyzing the same token.
 
+### Is it making money?
+
+`make report` (or `make report DAYS=30`) starts with how the trades went, paper and live apart, in total and split by
+exit reason and by source. `docker exec recorder recorder report -json` gives the same to other programs.
+
+| Number | Meaning |
+|---|---|
+| result | Sum of what each closed position returned minus what it cost, after network costs |
+| won | Share of closed positions that ended above zero, after costs |
+| per trade | Mean, median, best and worst result, as a share of what the position cost |
+| drawdown | Deepest fall of the running total from its highest point |
+| held for | Mean time from the BUY to the last SELL |
+
+Positions still open, or sold only in part, are counted but have no result yet. Jupiter's quotes include swap fees and
+price impact but not network costs, so 0.00002 SOL per position is taken off (`-costs` changes it). Paper trades fill at
+the quoted price, and real ones can do worse when the price moves fast: **expect live results below paper results.**
+
 ### Is the filter right?
 
 The `recorder` keeps following every analyzed token, **rejected ones included**, and saves its price 1m, 5m, 15m, 1h,
-6h and 24h after the decision. `make report` (or `make report DAYS=30`) then shows:
+6h and 24h after the decision. The second half of `make report` shows:
 
 - what happened to the tokens it approved, next to the ones it rejected;
 - for tokens stopped by a **single** filter, what that filter alone kept out. If they mostly went up, it is too strict.
@@ -488,6 +505,7 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `TRADE_FILLS_CHANNEL` | | `trade_fills` | Output channel |
 | `TRADE_ERRORS_CHANNEL` | | `trade_errors` | Failed / aborted trades |
 | `CONFIRM_TIMEOUT_SECONDS` | | `90` | Max wait for the on-chain confirmation of a trade |
+| `RECLAIM_RENT` | | `true` | After selling all of a token, close its empty account to get the rent back (live only) |
 | `MAX_OPEN_POSITIONS` | | `5` | Positions open at the same time; `0` disables |
 | `MAX_DAILY_SPEND_SOL` | | `1` | SOL spent on BUYs in the last 24h; `0` disables |
 | `MAX_DAILY_LOSS_SOL` | | `0.1` | Stop buying after losing this much in 24h; `0` disables |
@@ -580,7 +598,7 @@ Tables: `tokens`, `decisions`, `price_checks`, `trades`, `trade_errors`, `price_
 | `make watch-decisions` / `make watch-trades` / `make positions` | Inspect Redis |
 | `make pause` / `make resume` | Kill switch: stop buying / buy again |
 | `make limits` / `make limits-reset` | Show / forget the purchases counted by the account limits |
-| `make report` | Is the risk filter choosing well? (`DAYS=7`) |
+| `make report` | How the trades went, and whether the risk filter is choosing well (`DAYS=7`) |
 | `make psql` | Open the database |
 | `make lint` / `make test` | `go vet` + `cargo clippy` / `go test` + `cargo test` |
 
@@ -625,7 +643,7 @@ limited.** The limits are on by default and survive restarts.
   nothing when they can't be priced, so a token that collapses and can't be sold is not a hidden loss.
 
 If the limits can't be read, nothing is bought. A blocked BUY goes to `trade_errors` with `stage: "guard"`. Network
-fees and account rent (about 0.002 SOL per new token) are not included. Run a single executor per wallet.
+fees and account rent (about 0.0008 SOL per token, returned after the sale) are not included. Run a single executor per wallet.
 
 Found a vulnerability? See [SECURITY.md](SECURITY.md).
 
