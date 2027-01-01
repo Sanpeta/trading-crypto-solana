@@ -7,6 +7,13 @@ and the project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Telegram bot** (#64), the new `notifier` service: alerts for every trade
+  with its result, buttons to buy and sell, and `/status`, `/positions`, `/pnl`,
+  `/pause` and `/resume`. Only the people you list can give orders, real money
+  needs a second tap, and the account limits still apply.
+- **Deciding yourself**: with `AUTO_BUY=false` approved tokens are announced, not
+  bought.
+- Decisions carry the token's name and symbol.
 - **risk-guard checks that a token can be sold** (#56): it quotes the sale of
   what it would buy and rejects tokens with no way out, or that lose more than
   `MAX_ROUND_TRIP_LOSS` (default 15%) on the round trip.
@@ -48,6 +55,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
   has always accepted both.
 
 ### Fixed
+- After switching between paper and live with positions open, the executor tried
+  to sell paper positions for real, and closed real ones only on paper.
 - When Jupiter's `/execute` didn't answer, the executor gave up on a trade that
   may have gone through, leaving tokens with no stop loss. It now looks for the
   transaction on-chain. (Trades where Jupiter pays the fee are the exception.)

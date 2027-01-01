@@ -15,7 +15,7 @@ Thanks for helping! This project is a small, readable, multi-language
 ```bash
 git clone https://github.com/Sanpeta/trading-crypto-solana.git
 cd trading-crypto-solana
-for s in solana-scanner risk-guard solana-executor position-manager dashboard recorder; do cp $s/.env.example $s/.env; done
+for s in solana-scanner risk-guard solana-executor position-manager dashboard recorder notifier; do cp $s/.env.example $s/.env; done
 cp .env.example .env
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d redis postgres
 ```

@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [solana-executor, position-manager, dashboard]
+        service: [solana-executor, position-manager, dashboard, notifier]
     defaults:
       run:
         working-directory: ${{ matrix.service }}
@@ -102,6 +102,7 @@ jobs:
       - run: |
           cmp solana-executor/streams.go position-manager/streams.go
           cmp solana-executor/streams.go dashboard/streams.go
+          cmp solana-executor/streams.go notifier/streams.go
           cmp risk-guard/src/streams.rs solana-scanner/src/streams.rs
           cmp risk-guard/src/retry.rs solana-scanner/src/retry.rs
 
@@ -113,6 +114,6 @@ jobs:
       - name: Use example env files
         run: |
           cp .env.example .env
-          for s in solana-scanner risk-guard solana-executor position-manager dashboard recorder; do cp $s/.env.example $s/.env; done
+          for s in solana-scanner risk-guard solana-executor position-manager dashboard recorder notifier; do cp $s/.env.example $s/.env; done
       - run: docker compose config --quiet
       - run: docker compose -f docker-compose.yml -f docker-compose.dev.yml config --quiet

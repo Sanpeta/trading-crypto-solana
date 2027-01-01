@@ -1,5 +1,5 @@
 // Code shared by every Go service. Keep the copies identical:
-//   solana-executor/streams.go, position-manager/streams.go, dashboard/streams.go
+//   solana-executor, position-manager, dashboard and notifier, each streams.go
 // (CI fails if they differ).
 
 package main

@@ -1,6 +1,6 @@
 # trading-crypto-solana — common tasks. Run `make` to list them.
-SERVICES   := solana-scanner risk-guard solana-executor position-manager dashboard recorder
-GO_SVCS    := solana-executor position-manager dashboard recorder
+SERVICES   := solana-scanner risk-guard solana-executor position-manager dashboard recorder notifier
+GO_SVCS    := solana-executor position-manager dashboard recorder notifier
 RUST_SVCS  := risk-guard solana-scanner
 # Works with and without a terminal: the kill switch must run over ssh too.
 REDIS_CLI  := scripts/redis-cli.sh

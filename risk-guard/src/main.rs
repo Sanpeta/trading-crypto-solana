@@ -64,6 +64,7 @@ struct Decision {
     sig: Option<String>,
     source: Option<String>, // where the scanner saw it, e.g. "pumpswap_create_pool"
     pass: bool,
+    auto_buy: bool, // false: nothing was bought, someone has to decide
     score: i32,
     blocked_by: Vec<&'static str>, // codes of the filters that rejected it
     flags: Vec<Flag>,              // everything the analysis noticed
@@ -73,6 +74,8 @@ struct Decision {
 
 #[derive(Debug, Clone, Serialize, Default)]
 struct Metrics {
+    name: Option<String>, // as the creator wrote it: says nothing about the token
+    symbol: Option<String>,
     token_program: String,
     token_extensions: Vec<String>, // Token-2022 only
     mint_authority: Option<String>,
@@ -118,6 +121,8 @@ struct Settings {
     taker_pubkey: String,
     jup_base: String, // https://api.jup.ag
     jup_api_key: String,
+
+    auto_buy: bool, // false: publish the decision and let a person buy
 
     // guard rails
     allow_token_2022: token2022::Policy,
@@ -247,6 +252,7 @@ fn load_settings() -> Result<Settings> {
         jup_base,
         jup_api_key,
 
+        auto_buy: env_bool("AUTO_BUY", true),
         allow_token_2022: token2022::Policy::parse(&env_string("ALLOW_TOKEN_2022", "false")),
         require_lp_locked: env_bool("REQUIRE_LP_LOCKED", false),
         min_lp_locked_pct: env_f64("MIN_LP_LOCKED_PCT", 0.95),
@@ -278,6 +284,9 @@ async fn main() -> Result<()> {
     info!("Redis: {}", streams::redis_address());
     info!("RPC: {}", redact_url(&s.rpc_url));
     info!("Raw channel: {} -> Pass: {}", s.ch_raw, s.ch_pass);
+    if !s.auto_buy {
+        info!("AUTO_BUY=false: approved tokens are announced, not bought");
+    }
 
     // `confirmed`, not the default `finalized`: that one is ~13s behind, and in
     // that time a new pool can be created, or emptied.
@@ -399,6 +408,7 @@ async fn handle_one(
         sig: signal.sig,
         source: signal.source,
         pass: blocked_by.is_empty(),
+        auto_buy: s.auto_buy,
         score: found.score,
         blocked_by,
         reasons: found.reasons(),
@@ -411,6 +421,9 @@ async fn handle_one(
     streams::publish(con, bus, &s.ch_decisions, &json).await?;
     if decision.pass {
         info!("✅ PASS {} | score={} | {:?}", decision.mint, decision.score, decision.reasons);
+        if !s.auto_buy {
+            return Ok(());
+        }
         let buy = serde_json::json!({ "action": "BUY", "mint": decision.mint, "source": "risk-guard" });
         streams::publish(con, bus, &s.ch_pass, &buy.to_string()).await?;
     } else {
@@ -453,6 +466,7 @@ async fn analyze(
     }
 
     if is_token_2022 {
+        (metrics.name, metrics.symbol) = token2022::name_and_symbol(&acct.data).unzip();
         // Read even when the policy ignores it: it is part of the report.
         let extensions = token2022::mint_extensions(&acct.data);
         if let Ok(names) = &extensions {
@@ -1071,6 +1085,7 @@ mod tests {
             taker_pubkey: String::new(),
             jup_base: String::new(),
             jup_api_key: String::new(),
+            auto_buy: true,
             allow_token_2022: token2022::Policy::SafeOnly,
             require_lp_locked: false,
             min_lp_locked_pct: 0.95,

@@ -44,6 +44,7 @@ type Signal struct {
 	Amount string `json:"amount,omitempty"` // token base units
 	Reason string `json:"reason,omitempty"` // see Exit
 	ID     string `json:"id,omitempty"`     // see sellID
+	DryRun bool   `json:"dryRun"`           // a paper position: there are no tokens to sell
 }
 
 func getEnv(key, def string) string {
@@ -311,7 +312,7 @@ func (m *Manager) requestSell(ctx context.Context, pos *Position, exit *Exit) {
 	pos.SellPendingSince = now
 	_ = m.rdb.HSet(ctx, redisKeyPos(pos.Mint), "sellPendingSince", now).Err()
 
-	signal, _ := json.Marshal(Signal{Action: "SELL", Mint: pos.Mint, Amount: exit.Amount.String(), Reason: exit.Reason, ID: pos.sellID()})
+	signal, _ := json.Marshal(Signal{Action: "SELL", Mint: pos.Mint, Amount: exit.Amount.String(), Reason: exit.Reason, ID: pos.sellID(), DryRun: pos.DryRun})
 	if err := m.streams.Publish(ctx, m.signalCh, string(signal)); err != nil {
 		log.Printf("⚠️ SELL not published: %v", err)
 	}
