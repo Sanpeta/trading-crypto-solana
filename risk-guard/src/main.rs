@@ -1,8 +1,13 @@
+mod flags;
+mod jupiter;
+mod retry;
 mod streams;
 mod token2022;
 
 use anyhow::{anyhow, Context, Result};
 use dotenvy::dotenv;
+use flags::{Findings, Flag, Severity::*};
+use jupiter::{Jupiter, QuoteError};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use solana_client::{
@@ -51,7 +56,6 @@ struct RawSignal {
     mint: String,
     sig: Option<String>,
     source: Option<String>,
-    ts: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,8 +65,9 @@ struct Decision {
     source: Option<String>, // where the scanner saw it, e.g. "pumpswap_create_pool"
     pass: bool,
     score: i32,
-    blocked_by: Vec<&'static str>, // stable names of the filters that rejected it
-    reasons: Vec<String>,
+    blocked_by: Vec<&'static str>, // codes of the filters that rejected it
+    flags: Vec<Flag>,              // everything the analysis noticed
+    reasons: Vec<String>,          // the messages of the flags
     metrics: Metrics,
 }
 
@@ -76,11 +81,15 @@ struct Metrics {
     decimals: u8,
     top10_pct: Option<f64>,
     pool_pct: Option<f64>, // share held by excluded owners (pool vaults, incinerator)
-    dev_wallet_pct: Option<f64>,
+    creator: Option<String>,       // who launched it (Pump.fun tokens)
+    creator_pct: Option<f64>,      // share of the supply the creator still holds
+    creator_tokens_24h: Option<u64>, // tokens of this creator seen in 24h, this one included
+    dev_wallet_pct: Option<f64>,   // same, for DEV_WALLET_PUBKEY
     price_usd: Option<f64>, // what one token costs in this quote, impact included
     ultra_price_impact: Option<f64>,
     ultra_slippage_bps: Option<i32>,
     ultra_fees_sol: Option<FeesSol>,
+    round_trip_loss: Option<f64>, // lost by buying and selling right away
     liquidity_sol: Option<f64>, // SOL in the token's launch pool right now
     lp_mint_guess: Option<String>,
     lp_locked_pct: Option<f64>, // share held by incinerator (best-effort)
@@ -97,7 +106,6 @@ struct FeesSol {
 #[derive(Debug, Clone)]
 struct Settings {
     rpc_url: String,
-    redis_url: String,
 
     ch_raw: String,
     ch_pass: String,
@@ -118,6 +126,8 @@ struct Settings {
     max_top10_pct: f64,
     max_price_impact: f64,
     max_dev_wallet_pct: f64,
+    max_creator_tokens: u64,  // 0 = don't check
+    max_round_trip_loss: f64, // 0 = don't check
     min_liquidity_sol: f64, // 0 = don't check
 
     excluded_holder_owners: HashSet<Pubkey>,
@@ -199,17 +209,15 @@ fn parse_excluded_owners(extra: &str) -> Result<HashSet<Pubkey>> {
         .iter()
         .copied()
         .chain(extra.split(',').map(str::trim).filter(|v| !v.is_empty()))
-        .map(|v| Pubkey::from_str(v).with_context(|| format!("EXCLUDED_HOLDER_OWNERS: pubkey inválido {v}")))
+        .map(|v| Pubkey::from_str(v).with_context(|| format!("EXCLUDED_HOLDER_OWNERS: invalid pubkey {v}")))
         .collect()
 }
 
 fn load_settings() -> Result<Settings> {
     let rpc_url = env_string("SOLANA_RPC_URL", "");
     if rpc_url.is_empty() {
-        return Err(anyhow!("SOLANA_RPC_URL não definido"));
+        return Err(anyhow!("SOLANA_RPC_URL is not set"));
     }
-
-    let redis_url = env_string("REDIS_ADDR", "redis://localhost:6379");
 
     let ch_raw = env_string("TRADE_SIGNAL_RAW_CHANNEL", "trade_signal_raw");
     let ch_pass = env_string("TRADE_SIGNAL_CHANNEL", "trade_signal");
@@ -224,12 +232,11 @@ fn load_settings() -> Result<Settings> {
 
     let mut jup_base = env_string("JUP_BASE", "https://api.jup.ag");
     jup_base = jup_base.trim_end_matches('/').to_string();
-    jup_base = jup_base.trim_end_matches("/ultra").to_string(); // evita base errada
+    jup_base = jup_base.trim_end_matches("/ultra").to_string();
     let jup_api_key = env_string("JUP_API_KEY", "");
 
     Ok(Settings {
         rpc_url,
-        redis_url,
         ch_raw,
         ch_pass,
         ch_reject,
@@ -246,6 +253,8 @@ fn load_settings() -> Result<Settings> {
         max_top10_pct: env_f64("MAX_TOP10_PCT", 0.35),
         max_price_impact: env_f64("MAX_PRICE_IMPACT", 0.15),
         max_dev_wallet_pct: env_f64("MAX_DEV_WALLET_PCT", 0.03),
+        max_creator_tokens: env_u64("MAX_CREATOR_TOKENS_24H", 1),
+        max_round_trip_loss: env_f64("MAX_ROUND_TRIP_LOSS", 0.15),
         min_liquidity_sol: env_f64("MIN_LIQUIDITY_SOL", 20.0),
 
         excluded_holder_owners: parse_excluded_owners(&env_string("EXCLUDED_HOLDER_OWNERS", ""))?,
@@ -259,65 +268,29 @@ fn load_settings() -> Result<Settings> {
     })
 }
 
-#[derive(Debug, Deserialize)]
-struct UltraOrderResp {
-    // fields we care about
-    // NOTE: `priceImpact` is a PERCENTAGE (0.35 = 0.35%);
-    // `priceImpactPct` is the same value as a fraction, in a string.
-    #[serde(default)]
-    priceImpact: Option<f64>,
-    #[serde(default)]
-    priceImpactPct: Option<String>,
-    #[serde(default)]
-    slippageBps: Option<i32>,
-
-    #[serde(default)]
-    signatureFeeLamports: Option<u64>,
-    #[serde(default)]
-    prioritizationFeeLamports: Option<u64>,
-    #[serde(default)]
-    rentFeeLamports: Option<u64>,
-
-    #[serde(default)]
-    inUsdValue: Option<f64>,
-    #[serde(default)]
-    outAmount: Option<String>,
-    #[serde(default)]
-    outUsdValue: Option<f64>,
-    #[serde(default)]
-    swapUsdValue: Option<f64>,
-
-    #[serde(default)]
-    requestId: Option<String>,
-
-    #[serde(default)]
-    errorCode: Option<i64>,
-    #[serde(default)]
-    errorMessage: Option<String>,
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenv().ok();
     env_logger::init();
 
     let s = load_settings()?;
-    info!("🛡️ Risk Guard iniciando...");
-    info!("Redis: {}", s.redis_url);
+    info!("🛡️ Risk guard starting");
+    info!("Redis: {}", streams::redis_address());
     info!("RPC: {}", redact_url(&s.rpc_url));
     info!("Raw channel: {} -> Pass: {}", s.ch_raw, s.ch_pass);
 
     // `confirmed`, not the default `finalized`: that one is ~13s behind, and in
     // that time a new pool can be created, or emptied.
     let rpc = Arc::new(RpcClient::new_with_commitment(s.rpc_url.clone(), CommitmentConfig::confirmed()));
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .build()
-        .context("reqwest build")?;
+    let jup = Arc::new(Jupiter {
+        http: reqwest::Client::builder().timeout(Duration::from_secs(6)).build().context("reqwest build")?,
+        base: s.jup_base.clone(),
+        api_key: s.jup_api_key.clone(),
+    });
 
     // Redis: one connection for the blocking XREADGROUP, one for publish/ack
     // (a blocking read would otherwise delay every publish behind it).
-    let rclient = redis::Client::open(s.redis_url.clone())?;
+    let rclient = streams::open_client()?;
     let mut read_conn = rclient.get_multiplexed_async_connection().await?;
     let pub_conn = rclient.get_multiplexed_async_connection().await?;
     let bus = streams::StreamCfg::from_env();
@@ -348,15 +321,15 @@ async fn main() -> Result<()> {
 
         for (id, payload) in batch {
             let rpc = rpc.clone();
-            let http = http.clone();
+            let jup = jup.clone();
             let s = s.clone();
             let bus = bus.clone();
             let cooldown = cooldown.clone();
             let mut con = pub_conn.clone();
 
             tokio::spawn(async move {
-                if let Err(e) = handle_one(payload, rpc, http, &s, &bus, cooldown, &mut con).await {
-                    error!("handle_one erro: {}", scrub_secrets(&format!("{e:?}")));
+                if let Err(e) = handle_one(payload, &rpc, &jup, &s, &bus, cooldown, &mut con).await {
+                    error!("token not handled: {}", scrub_secrets(&format!("{e:?}")));
                 }
                 // ack after handling: a crash mid-analysis re-delivers the mint
                 if let Err(e) = streams::ack(&mut con, &s.ch_raw, GROUP, &id).await {
@@ -367,87 +340,116 @@ async fn main() -> Result<()> {
     }
 }
 
+/// RPC reads are repeated for a while: a pool a few seconds old may not be
+/// visible on every node yet, and losing a token to a timeout helps nobody.
+const RPC: retry::Backoff = retry::Backoff {
+    first: Duration::from_millis(300),
+    max: Duration::from_secs(2),
+    give_up_after: Duration::from_secs(10),
+};
+
+/// Runs an RPC call until it works.
+macro_rules! rpc {
+    ($what:literal, $call:expr) => {
+        retry::retry(RPC, || $call).await.map_err(|e| anyhow!("{}: {e}", $what))
+    };
+}
+
 async fn handle_one(
     payload: String,
-    rpc: Arc<RpcClient>,
-    http: reqwest::Client,
+    rpc: &RpcClient,
+    jup: &Jupiter,
     s: &Settings,
     bus: &streams::StreamCfg,
     cooldown: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
-    pub_conn: &mut redis::aio::MultiplexedConnection,
+    con: &mut redis::aio::MultiplexedConnection,
 ) -> Result<()> {
-    let sig_obj: RawSignal = match serde_json::from_str::<RawSignal>(&payload) {
-        Ok(v) => v,
-        Err(_) => RawSignal { mint: payload.trim().to_string(), sig: None, source: None, ts: None },
-    };
+    let signal: RawSignal = serde_json::from_str(&payload)
+        .unwrap_or_else(|_| RawSignal { mint: payload.trim().to_string(), sig: None, source: None });
 
-    let mint = sig_obj.mint.trim().to_string();
-    if mint.is_empty() {
+    let mint_str = signal.mint.trim().to_string();
+    if mint_str.is_empty() {
         return Ok(());
     }
+    let mint = Pubkey::from_str(&mint_str).with_context(|| format!("invalid mint {mint_str:?}"))?;
 
-    // cooldown (evita reprocessar o mesmo mint em loop)
+    // the same mint can arrive more than once
     {
-        let mut map = cooldown.lock().await;
+        let mut seen = cooldown.lock().await;
         let now = Instant::now();
-        map.retain(|_, t| now.duration_since(*t) < Duration::from_secs(s.cooldown_secs));
-        if let Some(last) = map.get(&mint) {
-            if now.duration_since(*last) < Duration::from_secs(s.cooldown_secs) {
-                info!("⏭️ cooldown ativo, ignorando mint {}", mint);
-                return Ok(());
-            }
+        seen.retain(|_, t| now.duration_since(*t) < Duration::from_secs(s.cooldown_secs));
+        if seen.contains_key(&mint_str) {
+            info!("⏭️ {mint_str} was analyzed recently, skipping");
+            return Ok(());
         }
-        map.insert(mint.clone(), now);
+        seen.insert(mint_str.clone(), now);
     }
 
-    let mut decision = analyze_mint(&mint, sig_obj.sig.as_deref(), &rpc, &http, &s).await?;
-    decision.source = sig_obj.source;
+    let mut found = Findings::default();
+    let mut metrics = Metrics::default();
+    if let Err(e) = analyze(&mint, signal.sig.as_deref(), rpc, jup, s, con, &mut found, &mut metrics).await {
+        // A token that could not be analyzed is rejected out loud. Otherwise it
+        // would vanish, and the records would look better than reality.
+        found.flag(Critical, "analysis_failed", 0, format!("Could not read the token: {}", scrub_secrets(&format!("{e:#}"))));
+    }
 
-    // publica decisão detalhada (log/auditoria)
-    let decision_json = serde_json::to_string(&decision)?;
-    streams::publish(pub_conn, bus, &s.ch_decisions, &decision_json).await?;
+    let blocked_by = found.blocked_by();
+    let decision = Decision {
+        mint: mint_str,
+        sig: signal.sig,
+        source: signal.source,
+        pass: blocked_by.is_empty(),
+        score: found.score,
+        blocked_by,
+        reasons: found.reasons(),
+        flags: found.flags,
+        metrics,
+    };
 
+    // the full record first, then the verdict
+    let json = serde_json::to_string(&decision)?;
+    streams::publish(con, bus, &s.ch_decisions, &json).await?;
     if decision.pass {
-        info!("✅ PASS {} | score={} | reasons={:?}", decision.mint, decision.score, decision.reasons);
-        // executor espera só o mint no trade_signal
-        streams::publish(pub_conn, bus, &s.ch_pass, &decision.mint).await?;
+        info!("✅ PASS {} | score={} | {:?}", decision.mint, decision.score, decision.reasons);
+        let buy = serde_json::json!({ "action": "BUY", "mint": decision.mint, "source": "risk-guard" });
+        streams::publish(con, bus, &s.ch_pass, &buy.to_string()).await?;
     } else {
-        warn!("❌ REJECT {} | score={} | reasons={:?}", decision.mint, decision.score, decision.reasons);
-        let reject_json = serde_json::to_string(&decision)?;
-        streams::publish(pub_conn, bus, &s.ch_reject, &reject_json).await?;
+        warn!("❌ REJECT {} | {:?} | score={} | {:?}", decision.mint, decision.blocked_by, decision.score, decision.reasons);
+        streams::publish(con, bus, &s.ch_reject, &json).await?;
     }
-
     Ok(())
 }
 
-async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, http: &reqwest::Client, s: &Settings) -> Result<Decision> {
-    let mut reasons = vec![];
-    let mut score: i32 = 0;
-    let mut metrics = Metrics::default();
+/// Fills in the findings and the metrics as it goes, so that whatever was
+/// learned before an error is kept.
+#[allow(clippy::too_many_arguments)]
+async fn analyze(
+    mint: &Pubkey,
+    sig: Option<&str>,
+    rpc: &RpcClient,
+    jup: &Jupiter,
+    s: &Settings,
+    con: &mut redis::aio::MultiplexedConnection,
+    found: &mut Findings,
+    metrics: &mut Metrics,
+) -> Result<()> {
+    // Being late costs money, so whatever doesn't need another answer first is
+    // asked at the same time.
+    let mint_str = mint.to_string();
+    let (acct, supply, top, buy) = tokio::join!(
+        async { rpc!("mint account", rpc.get_account(mint)) },
+        async { rpc!("supply", rpc.get_token_supply(mint)) },
+        async { rpc!("largest holders", rpc.get_token_largest_accounts(mint)) },
+        jup.quote(&s.input_mint, &mint_str, s.amount_lamports, &s.taker_pubkey),
+    );
 
-    let mint = Pubkey::from_str(mint_str).context("mint pubkey inválido")?;
-
-    // --- 1) Mint account (mintable/freezable + token program)
-    let acct = rpc.get_account(&mint).await.context("get_account(mint)")?;
-    let owner = acct.owner.to_string();
-    metrics.token_program = owner.clone();
-
-    let is_token_2022 = owner == TOKEN_2022_PROGRAM_ID;
-    let is_token_prog = owner == TOKEN_PROGRAM_ID || is_token_2022;
-
-    if !is_token_prog {
-        reasons.push(format!("mint owner não é token program (owner={})", owner));
-        score -= 50;
-        return Ok(Decision {
-            mint: mint_str.to_string(),
-            sig: sig_opt.map(|s| s.to_string()),
-            source: None,
-            pass: false,
-            score,
-            blocked_by: vec!["not_a_token"],
-            reasons,
-            metrics,
-        });
+    // --- 1) Mint account: token program, extensions, authorities
+    let acct = acct?;
+    metrics.token_program = acct.owner.to_string();
+    let is_token_2022 = metrics.token_program == TOKEN_2022_PROGRAM_ID;
+    if metrics.token_program != TOKEN_PROGRAM_ID && !is_token_2022 {
+        found.flag(Critical, "not_a_token", 50, format!("Not owned by a token program (owner {})", metrics.token_program));
+        return Ok(());
     }
 
     if is_token_2022 {
@@ -458,59 +460,48 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
         }
         let rejection = match s.allow_token_2022 {
             token2022::Policy::AllowAll => None,
-            token2022::Policy::Reject => Some("Token-2022 detectado e ALLOW_TOKEN_2022=false".to_string()),
+            token2022::Policy::Reject => Some("Token-2022 mint, and ALLOW_TOKEN_2022=false".to_string()),
             token2022::Policy::SafeOnly => match &extensions {
-                Err(e) => Some(format!("Token-2022 detectado, mas não consegui ler as extensões: {e}")),
+                Err(e) => Some(format!("Token-2022 mint whose extensions can't be read: {e}")),
                 Ok(names) => match token2022::dangerous(names)[..] {
                     [] => None,
-                    ref bad => Some(format!("Token-2022 detectado com extensões perigosas: {}", bad.join(", "))),
+                    ref bad => Some(format!("Token-2022 mint with dangerous extensions: {}", bad.join(", "))),
                 },
             },
         };
         match rejection {
-            Some(reason) => {
-                reasons.push(reason);
-                score -= 40;
-            }
-            None => score += 2,
+            Some(why) => found.flag(Critical, "token_2022", 40, why),
+            None => found.good(2),
         }
     }
 
-    let (mint_auth, freeze_auth, decimals_guess) = parse_mint_authorities(&acct.data)?;
-    metrics.mint_authority = mint_auth.map(|p| p.to_string());
-    metrics.freeze_authority = freeze_auth.map(|p| p.to_string());
-    metrics.decimals = decimals_guess;
-
-    if mint_auth.is_some() {
-        reasons.push("mintAuthority != None (mintável)".to_string());
-        score -= 80;
-    } else {
-        score += 10;
+    let (mint_authority, freeze_authority, decimals) = parse_mint_authorities(&acct.data)?;
+    metrics.mint_authority = mint_authority.map(|p| p.to_string());
+    metrics.freeze_authority = freeze_authority.map(|p| p.to_string());
+    metrics.decimals = decimals;
+    match mint_authority {
+        Some(_) => found.flag(Critical, "mint_authority", 80, "Mint authority is set: more supply can be created"),
+        None => found.good(10),
+    }
+    match freeze_authority {
+        Some(_) => found.flag(Critical, "freeze_authority", 60, "Freeze authority is set: your tokens can be frozen"),
+        None => found.good(8),
     }
 
-    if freeze_auth.is_some() {
-        reasons.push("freezeAuthority != None (freezable)".to_string());
-        score -= 60;
-    } else {
-        score += 8;
-    }
-
-    // --- 2) Supply + Top10 concentration
-    let supply = rpc.get_token_supply(&mint).await.context("get_token_supply")?;
+    // --- 2) Supply and top 10 concentration
+    let supply = supply?;
     metrics.supply_raw = supply.amount.clone();
     metrics.decimals = supply.decimals;
-
     let supply_raw = supply.amount.parse::<u128>().unwrap_or(0);
     if supply_raw == 0 {
-        reasons.push("supply=0 (muito cedo / inválido)".to_string());
-        score -= 30;
+        found.flag(Warn, "no_supply", 30, "Supply is zero");
     }
 
-    let top = rpc.get_token_largest_accounts(&mint).await.context("get_token_largest_accounts")?;
-    let holders = resolve_holders(rpc, &top).await?;
+    let top = top?;
+    let holders = rpc!("holders", resolve_holders(rpc, &top))?;
 
-    let graduation_pools = pumpswap_graduation_pools(&mint);
-    let graduated = holders.iter().any(|(owner, amount)| *amount > 0 && graduation_pools.contains(owner));
+    let graduation_pools = pumpswap_graduation_pools(mint);
+    let graduated_to = holders.iter().find(|(owner, amount)| *amount > 0 && graduation_pools.contains(owner)).map(|(owner, _)| *owner);
 
     if supply_raw > 0 {
         let mut excluded = s.excluded_holder_owners.clone();
@@ -518,190 +509,216 @@ async fn analyze_mint(mint_str: &str, sig_opt: Option<&str>, rpc: &RpcClient, ht
         let (top10_pct, pool_pct) = holder_concentration(&holders, &excluded, supply_raw);
         metrics.top10_pct = Some(top10_pct);
         metrics.pool_pct = Some(pool_pct);
-
         if top10_pct > s.max_top10_pct {
-            reasons.push(format!("Top10 muito concentrado: {:.2}% > {:.2}%", top10_pct * 100.0, s.max_top10_pct * 100.0));
-            score -= 50;
+            found.flag(Critical, "top10", 50, format!("Top 10 holders have {:.2}% > {:.2}%", top10_pct * 100.0, s.max_top10_pct * 100.0));
         } else {
-            score += 10;
+            found.good(10);
         }
     }
 
-    // --- 3) Dev wallet share (opcional)
-    if let Some(dev_wallet_str) = s.dev_wallet.as_deref() {
-        if let Ok(dev_pk) = Pubkey::from_str(dev_wallet_str) {
-            if let Ok(dev_raw) = dev_wallet_token_raw(rpc, &dev_pk, &mint).await {
-                if supply_raw > 0 {
-                    let dev_pct = (dev_raw as f64) / (supply_raw as f64);
-                    metrics.dev_wallet_pct = Some(dev_pct);
-
-                    if dev_pct > s.max_dev_wallet_pct {
-                        reasons.push(format!("Dev wallet muito grande: {:.2}% > {:.2}%", dev_pct * 100.0, s.max_dev_wallet_pct * 100.0));
-                        score -= 25;
-                    } else {
-                        score += 3;
-                    }
-                }
-            }
-        }
-    }
-
-    // --- 4) Ultra /order (priceImpact / slippage / fees estimadas)
-    if s.jup_api_key.is_empty() {
-        reasons.push("JUP_API_KEY vazio (não consegui checar Ultra /order)".to_string());
-        score -= 5;
-    } else {
-        match ultra_order(http, s, mint_str).await {
-            Ok(u) => {
-                if is_insufficient_funds(&u) {
-                    reasons.push("taker sem saldo para AMOUNT_LAMPORTS (Insufficient funds) — usando só a cotação".to_string());
-                }
-                if let Some(pi) = impact_fraction(&u) {
-                    metrics.ultra_price_impact = Some(pi);
-                    if pi > s.max_price_impact {
-                        reasons.push(format!("priceImpact alto: {:.2}% > {:.2}%", pi * 100.0, s.max_price_impact * 100.0));
-                        score -= 35;
-                    } else {
-                        score += 8;
-                    }
-                } else {
-                    reasons.push("Ultra /order sem priceImpact".to_string());
-                    score -= 3;
-                }
-
-                metrics.ultra_slippage_bps = u.slippageBps;
-                metrics.price_usd = quoted_price_usd(&u, metrics.decimals);
-
-                if let (Some(sig_fee), Some(pri_fee), Some(rent_fee)) =
-                    (u.signatureFeeLamports, u.prioritizationFeeLamports, u.rentFeeLamports)
-                {
-                    let signature = sig_fee as f64 / 1e9;
-                    let priority = pri_fee as f64 / 1e9;
-                    let rent = rent_fee as f64 / 1e9;
-
-                    let mut est_total = signature + priority + rent;
-                    if s.input_mint == WSOL_MINT {
-                        est_total += (s.amount_lamports as f64) / 1e9;
-                    }
-
-                    metrics.ultra_fees_sol = Some(FeesSol {
-                        signature,
-                        priority,
-                        rent,
-                        est_total_in_plus_fees: est_total,
-                    });
-                }
-            }
-            Err(e) => {
-                reasons.push(format!("Ultra /order falhou: {e}"));
-                score -= 10;
-            }
-        }
-    }
-
-    // --- 5) LP “burn/locked” (best-effort) usando a tx signature (se veio do scanner)
-    let launch_sig = sig_opt.and_then(|v| Signature::from_str(v).ok()).filter(|_| !graduated);
-    let launch_tx = match &launch_sig {
-        Some(sig) => fetch_transaction(rpc, sig).await.ok(),
-        None => None,
+    let sell = async {
+        let tokens = buy.as_ref().ok()?.out_amount().filter(|n| *n > 0 && s.max_round_trip_loss > 0.0)?;
+        Some(jup.quote(&mint_str, &s.input_mint, tokens, "").await.map(|q| q.out_amount().unwrap_or(0)))
     };
+    let (creator, sell, pool) =
+        tokio::join!(read_creator(rpc, con, mint, graduated_to, supply_raw), sell, read_pool(rpc, sig, graduated_to));
 
-    if graduated {
+    // --- 3) Who is behind it
+    let creator = creator?;
+    metrics.creator = creator.wallet.map(|w| w.to_string());
+    metrics.creator_pct = creator.share;
+    metrics.creator_tokens_24h = creator.tokens_24h;
+    if let (Some(dev_wallet), true) = (s.dev_wallet.as_deref().and_then(|w| Pubkey::from_str(w).ok()), supply_raw > 0) {
+        if let Ok(held) = dev_wallet_token_raw(rpc, &dev_wallet, mint).await {
+            metrics.dev_wallet_pct = Some(held as f64 / supply_raw as f64);
+        }
+    }
+    judge_creator(metrics, s.max_dev_wallet_pct, s.max_creator_tokens, found);
+
+    // --- 4) Can it be bought, and sold back?
+    if let Ok(q) = &buy {
+        if q.insufficient_funds() {
+            found.flag(Info, "taker_without_funds", 0, "RISK_TAKER_PUBKEY can't pay for AMOUNT_LAMPORTS, using the quote only");
+        }
+        metrics.ultra_price_impact = q.impact();
+        metrics.ultra_slippage_bps = q.slippage_bps;
+        metrics.price_usd = q.price_usd(metrics.decimals);
+        match metrics.ultra_price_impact {
+            Some(impact) if impact > s.max_price_impact => {
+                found.flag(Critical, "price_impact", 35, format!("Price impact is {:.2}% > {:.2}%", impact * 100.0, s.max_price_impact * 100.0));
+            }
+            Some(_) => found.good(8),
+            None => found.flag(Warn, "no_price_impact", 3, "The quote has no price impact"),
+        }
+        if let (Some(signature), Some(priority), Some(rent)) =
+            (q.signature_fee_lamports, q.prioritization_fee_lamports, q.rent_fee_lamports)
+        {
+            let sol = |lamports: u64| lamports as f64 / 1e9;
+            let spent = if s.input_mint == WSOL_MINT { s.amount_lamports } else { 0 };
+            metrics.ultra_fees_sol = Some(FeesSol {
+                signature: sol(signature),
+                priority: sol(priority),
+                rent: sol(rent),
+                est_total_in_plus_fees: sol(signature + priority + rent + spent),
+            });
+        }
+    }
+    judge_quotes(buy.as_ref().err(), sell, s, metrics, found);
+
+    // --- 5) LP burned or locked (best effort), from the launch transaction
+    if graduated_to.is_some() {
         // Pump.fun burns the pool's LP tokens when the token graduates, so
         // that liquidity can never be withdrawn. The LP mint can't show it:
         // burning takes its supply to zero, which looks like an empty pool.
         metrics.lp_locked_pct = Some(1.0);
-        score += 10;
-    } else if let Some(tx) = &launch_tx {
-        metrics.lp_mint_guess = guess_lp_mint(tx, mint_str);
-        if let Some(lp_mint_str) = metrics.lp_mint_guess.as_deref() {
-            if let Ok(lp_locked_pct) = lp_locked_pct_incinerator(rpc, lp_mint_str).await {
-                metrics.lp_locked_pct = Some(lp_locked_pct);
-
-                if lp_locked_pct >= s.min_lp_locked_pct {
-                    score += 10;
+        found.good(10);
+    } else if let Some(tx) = &pool.launch_tx {
+        metrics.lp_mint_guess = guess_lp_mint(tx, &mint_str);
+        if let Some(lp_mint) = metrics.lp_mint_guess.as_deref() {
+            if let Ok(locked) = lp_locked_pct_incinerator(rpc, lp_mint).await {
+                metrics.lp_locked_pct = Some(locked);
+                let message = || format!("LP burned or locked: {:.2}% < {:.2}%", locked * 100.0, s.min_lp_locked_pct * 100.0);
+                if locked >= s.min_lp_locked_pct {
+                    found.good(10);
+                } else if s.require_lp_locked {
+                    found.flag(Critical, "lp_not_locked", 40, message());
                 } else {
-                    let msg = format!("LP não parece lockado/burned o suficiente: {:.2}% < {:.2}%",
-                        lp_locked_pct * 100.0,
-                        s.min_lp_locked_pct * 100.0
-                    );
-                    if s.require_lp_locked {
-                        reasons.push(msg);
-                        score -= 40;
-                    } else {
-                        reasons.push(format!("{msg} (REQUIRE_LP_LOCKED=false)"));
-                        score -= 5;
-                    }
+                    found.flag(Warn, "lp_not_locked", 5, message() + " (REQUIRE_LP_LOCKED=false)");
                 }
             }
         }
-    } else if sig_opt.is_none() && s.require_lp_locked {
-        reasons.push("REQUIRE_LP_LOCKED=true mas não veio sig (não deu pra checar LP)".to_string());
-        score -= 20;
+    } else if sig.is_none() && s.require_lp_locked {
+        found.flag(Warn, "lp_unknown", 20, "REQUIRE_LP_LOCKED=true, but the signal has no launch transaction to check");
     }
 
-    // --- 6) Liquidez: quanto SOL dá para tirar do pool agora
-    let sol_vaults = if graduated {
-        vec![associated_token_account(&graduation_pools[0], &Pubkey::from_str(WSOL_MINT)?)?]
-    } else {
-        launch_tx.as_ref().map(raydium_sol_vaults).unwrap_or_default()
-    };
-    metrics.liquidity_sol = smallest_vault_sol(rpc, &sol_vaults).await;
+    // --- 6) Liquidity: how much SOL can be taken out of the pool now
+    metrics.liquidity_sol = pool.sol;
     if s.min_liquidity_sol > 0.0 {
         match low_liquidity(metrics.liquidity_sol, s.min_liquidity_sol) {
-            Some(reason) => {
-                reasons.push(reason);
-                score -= 40;
-            }
-            None => score += 5,
+            Some(why) => found.flag(Critical, "liquidity", 40, why),
+            None => found.good(5),
         }
     }
-
-    // --- decisão final
-    let mut blocked_by = hard_fails(&reasons, s.require_lp_locked);
-    if blocked_by.is_empty() && score < 0 {
-        blocked_by.push("low_score");
-    }
-    let pass = blocked_by.is_empty();
-
-    Ok(Decision {
-        mint: mint_str.to_string(),
-        sig: sig_opt.map(|s| s.to_string()),
-        source: None,
-        pass,
-        score,
-        blocked_by,
-        reasons,
-        metrics,
-    })
+    Ok(())
 }
 
-/// Filters that reject a token whatever its score: (name, how its reason is
-/// recognized). The names are stored by the recorder, so don't rename them.
-const HARD_FAILS: [(&str, &str); 6] = [
-    ("mint_authority", "mintAuthority"),
-    ("freeze_authority", "freezeAuthority"),
-    ("token_2022", "Token-2022 detectado"),
-    ("top10", "Top10 muito concentrado"),
-    ("price_impact", "priceImpact alto"),
-    ("liquidity", "Liquidez insuficiente"),
-];
-
-fn hard_fails(reasons: &[String], require_lp_locked: bool) -> Vec<&'static str> {
-    let given = |text: &str| reasons.iter().any(|r| r.contains(text));
-    let mut names: Vec<&'static str> =
-        HARD_FAILS.iter().filter(|(_, text)| given(text)).map(|(name, _)| *name).collect();
-    if require_lp_locked && given("LP não parece") {
-        names.push("lp_not_locked");
-    }
-    names
+#[derive(Default)]
+struct Creator {
+    wallet: Option<Pubkey>,
+    share: Option<f64>, // of the supply
+    tokens_24h: Option<u64>,
 }
 
-/// USD paid per whole token in a quote.
-fn quoted_price_usd(u: &UltraOrderResp, decimals: u8) -> Option<f64> {
-    let tokens = u.outAmount.as_deref()?.parse::<f64>().ok()? / 10f64.powi(decimals.into());
-    let price = u.inUsdValue? / tokens;
-    (price.is_finite() && price > 0.0).then_some(price)
+/// Who launched a graduated token, and what else is known about them.
+async fn read_creator(
+    rpc: &RpcClient,
+    con: &mut redis::aio::MultiplexedConnection,
+    mint: &Pubkey,
+    graduation_pool: Option<Pubkey>,
+    supply: u128,
+) -> Result<Creator> {
+    let Some(pool) = graduation_pool else { return Ok(Creator::default()) };
+    let account = rpc!("pool account", rpc.get_account(&pool))?;
+    let Some(wallet) = pool_coin_creator(&account.data) else { return Ok(Creator::default()) };
+    // Some creators share their fees through a program address, which holds
+    // nothing itself: that says nothing about the person.
+    let share = if supply > 0 && wallet.is_on_curve() {
+        let held = rpc!("creator balance", dev_wallet_token_raw(rpc, &wallet, mint))?;
+        Some(held as f64 / supply as f64)
+    } else {
+        None
+    };
+    Ok(Creator { wallet: Some(wallet), share, tokens_24h: count_creator_tokens(con, &wallet, mint).await })
+}
+
+struct LaunchPool {
+    launch_tx: Option<EncodedConfirmedTransactionWithStatusMeta>, // Raydium only
+    sol: Option<f64>,
+}
+
+/// The SOL in the token's launch pool: its graduation pool, or the Raydium
+/// pool created by transaction `sig`.
+async fn read_pool(rpc: &RpcClient, sig: Option<&str>, graduation_pool: Option<Pubkey>) -> LaunchPool {
+    let (launch_tx, vaults) = match graduation_pool {
+        // A pool priced in something else has no SOL vault: can't be measured.
+        Some(pool) => (None, Pubkey::from_str(WSOL_MINT).ok().and_then(|sol| associated_token_account(&pool, &sol).ok()).into_iter().collect()),
+        None => {
+            let tx = match sig.and_then(|v| Signature::from_str(v).ok()) {
+                Some(sig) => rpc!("launch transaction", fetch_transaction(rpc, &sig))
+                    .map_err(|e| warn!("{}", scrub_secrets(&e.to_string())))
+                    .ok(),
+                None => None,
+            };
+            let vaults = tx.as_ref().map(raydium_sol_vaults).unwrap_or_default();
+            (tx, vaults)
+        }
+    };
+    LaunchPool { sol: smallest_vault_sol(rpc, &vaults).await, launch_tx }
+}
+
+/// Creators who keep a large share can dump it on you, and the ones who launch
+/// token after token almost always drain them: in 8.6 hours of graduations, 28
+/// of their 33 tokens ended below 2 SOL, against 78 of 147 for the others.
+fn judge_creator(metrics: &Metrics, max_share: f64, max_tokens: u64, found: &mut Findings) {
+    match metrics.creator_pct.into_iter().chain(metrics.dev_wallet_pct).reduce(f64::max) {
+        Some(share) if share > max_share => {
+            found.flag(Critical, "creator_share", 25, format!("The creator holds {:.2}% > {:.2}%", share * 100.0, max_share * 100.0));
+        }
+        Some(_) => found.good(3),
+        None => {}
+    }
+    if let Some(tokens) = metrics.creator_tokens_24h.filter(|n| max_tokens > 0 && *n > max_tokens) {
+        found.flag(Critical, "serial_creator", 25, format!("The creator launched {tokens} tokens in 24h > {max_tokens}"));
+    }
+}
+
+/// Buying is easy. `sell` is what selling the tokens right back would return
+/// (None: not asked). Not knowing is treated like a no.
+fn judge_quotes(
+    buy_error: Option<&QuoteError>,
+    sell: Option<Result<u64, QuoteError>>,
+    s: &Settings,
+    metrics: &mut Metrics,
+    found: &mut Findings,
+) {
+    if let Some(e) = buy_error {
+        found.flag(Critical, "no_quote", 10, format!("No quote to buy it: {}", scrub_secrets(&e.to_string())));
+        return;
+    }
+    match sell {
+        None => {}
+        Some(Err(e @ QuoteError::NoTrade(_))) => {
+            found.flag(Critical, "cannot_sell", 50, format!("It can't be sold back: {e}"));
+        }
+        Some(Err(e)) => found.flag(Critical, "no_quote", 10, format!("No quote to sell it back: {}", scrub_secrets(&e.to_string()))),
+        Some(Ok(returned)) => {
+            let loss = jupiter::round_trip_loss(s.amount_lamports, returned);
+            metrics.round_trip_loss = Some(loss);
+            if loss > s.max_round_trip_loss {
+                let limit = s.max_round_trip_loss * 100.0;
+                found.flag(Critical, "cannot_sell", 50, format!("Buying and selling back loses {:.2}% > {limit:.2}%", loss * 100.0));
+            } else {
+                found.good(5);
+            }
+        }
+    }
+}
+
+/// How many tokens of this creator were seen in 24h, counting this one. Only
+/// knows about the time this bot was running. None if Redis can't say.
+async fn count_creator_tokens(con: &mut redis::aio::MultiplexedConnection, creator: &Pubkey, mint: &Pubkey) -> Option<u64> {
+    const DAY: i64 = 24 * 3600;
+    let key = format!("creator:{creator}");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    let counted: redis::RedisResult<(u64,)> = redis::pipe()
+        .atomic()
+        .cmd("ZADD").arg(&key).arg("NX").arg(now).arg(mint.to_string()).ignore()
+        .cmd("ZREMRANGEBYSCORE").arg(&key).arg("-inf").arg(now - DAY).ignore()
+        .cmd("EXPIRE").arg(&key).arg(DAY).ignore()
+        .cmd("ZCARD").arg(&key)
+        .query_async(con)
+        .await;
+    counted.map(|(n,)| n).map_err(|e| warn!("creator history: {e}")).ok()
 }
 
 // --------------------- RPC helpers ---------------------
@@ -741,6 +758,13 @@ async fn resolve_holders(
         .filter_map(|acc| token_account_owner_amount(&acc.data))
         .map(|(owner, amt)| (owner, amt as u128))
         .collect())
+}
+
+/// Who launched a Pump.fun token. Its graduation pool records it, right after
+/// index, creator (the pool's), four mints and vaults, and the LP supply.
+fn pool_coin_creator(pool_data: &[u8]) -> Option<Pubkey> {
+    let bytes: [u8; 32] = pool_data.get(211..243)?.try_into().ok()?;
+    (bytes != [0; 32]).then(|| Pubkey::new_from_array(bytes))
 }
 
 /// Where a Pump.fun token's liquidity goes when it graduates: PumpSwap pool 0,
@@ -789,7 +813,7 @@ fn holder_concentration(holders: &[(Pubkey, u128)], excluded: &HashSet<Pubkey>, 
 fn parse_mint_authorities(data: &[u8]) -> Result<(Option<Pubkey>, Option<Pubkey>, u8)> {
     // SPL Mint base layout starts at 0..82 (Token-2022 may have extensions after)
     if data.len() < 82 {
-        return Err(anyhow!("mint account data muito curta: {}", data.len()));
+        return Err(anyhow!("mint account data too short: {}", data.len()));
     }
 
     let (mint_auth, _) = parse_coption_pubkey(data, 0)?;
@@ -817,7 +841,7 @@ fn parse_coption_pubkey(data: &[u8], offset: usize) -> Result<(Option<Pubkey>, u
         let pk = Pubkey::new_from_array(data[start..end].try_into().unwrap());
         Ok((Some(pk), end))
     } else {
-        Err(anyhow!("coption tag inválida: {}", tag))
+        Err(anyhow!("invalid coption tag: {}", tag))
     }
 }
 
@@ -830,13 +854,11 @@ async fn dev_wallet_token_raw(rpc: &RpcClient, owner: &Pubkey, mint: &Pubkey) ->
     let mut total: u128 = 0;
 
     for keyed in accounts {
-        // keyed.pubkey é String
         let acc_pk = match Pubkey::from_str(&keyed.pubkey) {
             Ok(p) => p,
             Err(_) => continue,
         };
 
-        // pega o balance via RPC (sem depender do UiAccountData)
         if let Ok(ui) = rpc.get_token_account_balance(&acc_pk).await {
             let amt = ui.amount.parse::<u128>().unwrap_or(0);
             total = total.saturating_add(amt);
@@ -901,8 +923,8 @@ async fn smallest_vault_sol(rpc: &RpcClient, vaults: &[Pubkey]) -> Option<f64> {
 fn low_liquidity(liquidity_sol: Option<f64>, min_sol: f64) -> Option<String> {
     match liquidity_sol {
         Some(sol) if sol >= min_sol => None,
-        Some(sol) => Some(format!("Liquidez insuficiente: {sol:.2} SOL no pool < {min_sol} SOL")),
-        None => Some("Liquidez insuficiente: não consegui medir o SOL do pool (MIN_LIQUIDITY_SOL=0 desliga a checagem)".to_string()),
+        Some(sol) => Some(format!("Not enough liquidity: {sol:.2} SOL in the pool < {min_sol} SOL")),
+        None => Some("Not enough liquidity: could not measure the SOL in the pool (MIN_LIQUIDITY_SOL=0 turns this check off)".to_string()),
     }
 }
 
@@ -930,7 +952,7 @@ fn guess_lp_mint(tx: &EncodedConfirmedTransactionWithStatusMeta, token_mint: &st
         .filter(|m| m != WSOL_MINT && m != USDC_MINT && m != token_mint)
         .collect();
 
-    // heurística: se sobrou exatamente 1 mint além do token, é um forte candidato a LP mint
+    // exactly one mint left besides the token: most likely the LP mint
     if filtered.len() == 1 {
         Some(filtered[0].clone())
     } else {
@@ -939,7 +961,7 @@ fn guess_lp_mint(tx: &EncodedConfirmedTransactionWithStatusMeta, token_mint: &st
 }
 
 async fn lp_locked_pct_incinerator(rpc: &RpcClient, lp_mint_str: &str) -> Result<f64> {
-    let lp_mint = Pubkey::from_str(lp_mint_str).context("lp mint inválido")?;
+    let lp_mint = Pubkey::from_str(lp_mint_str).context("invalid LP mint")?;
     let supply = rpc.get_token_supply(&lp_mint).await.context("get_token_supply(lp)")?;
     let supply_raw = supply.amount.parse::<u128>().unwrap_or(0);
     if supply_raw == 0 {
@@ -957,60 +979,6 @@ async fn lp_locked_pct_incinerator(rpc: &RpcClient, lp_mint_str: &str) -> Result
         .sum();
 
     Ok((incinerator_amt as f64) / (supply_raw as f64))
-}
-
-// --------------------- Ultra /order ---------------------
-
-fn is_insufficient_funds(u: &UltraOrderResp) -> bool {
-    u.errorCode == Some(1)
-}
-
-/// Absolute price impact as a fraction (0.0035 = 0.35%). Prefers
-/// `priceImpactPct` (fraction) and falls back to `priceImpact` (percent).
-fn impact_fraction(u: &UltraOrderResp) -> Option<f64> {
-    u.priceImpactPct
-        .as_deref()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .or_else(|| u.priceImpact.map(|p| p / 100.0))
-        .map(f64::abs)
-}
-
-async fn ultra_order(http: &reqwest::Client, s: &Settings, output_mint: &str) -> Result<UltraOrderResp> {
-    let mut url = format!(
-        "{}/ultra/v1/order?inputMint={}&outputMint={}&amount={}",
-        s.jup_base, s.input_mint, output_mint, s.amount_lamports
-    );
-    if !s.taker_pubkey.is_empty() {
-        url.push_str("&taker=");
-        url.push_str(&s.taker_pubkey);
-    }
-
-    let mut req = http.get(url);
-    req = req.header("x-api-key", s.jup_api_key.clone());
-
-    let resp = req.send().await.context("ultra order send")?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-
-    if !status.is_success() {
-        return Err(anyhow!("Ultra HTTP {}: {}", status.as_u16(), text));
-    }
-
-    let out: UltraOrderResp = serde_json::from_str(&text).context("parse ultra order json")?;
-    // errorCode 1 = "Insufficient funds": the taker can't pay, so Ultra returns
-    // no transaction, but the quote (price impact, USD values) is still there
-    // and that's all the risk check needs.
-    if is_insufficient_funds(&out) && impact_fraction(&out).is_some() {
-        return Ok(out);
-    }
-    if out.errorMessage.is_some() || out.errorCode.is_some() {
-        return Err(anyhow!(
-            "Ultra order error {:?}: {:?}",
-            out.errorCode,
-            out.errorMessage
-        ));
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -1052,31 +1020,11 @@ mod tests {
     }
 
     #[test]
-    fn rejections_name_their_filters() {
-        let all = |r: &[&str]| r.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let reasons = all(&["Top10 muito concentrado: 80.73% > 35.00%", &low_liquidity(None, 20.0).unwrap()]);
-        assert_eq!(hard_fails(&reasons, false), ["top10", "liquidity"]);
-        let lp = all(&["LP não parece lockado/burned o suficiente: 0.00% < 95.00%"]);
-        assert!(hard_fails(&lp, false).is_empty());
-        assert_eq!(hard_fails(&lp, true), ["lp_not_locked"]);
-    }
-
-    #[test]
-    fn price_comes_from_the_quote() {
-        let quote = |v: &str| serde_json::from_str::<UltraOrderResp>(v).unwrap();
-        // $0.60 buys 30,000 tokens of 6 decimals
-        let price = quoted_price_usd(&quote(r#"{"inUsdValue":0.6,"outAmount":"30000000000"}"#), 6).unwrap();
-        assert!((price - 0.00002).abs() < 1e-12, "{price}");
-        assert_eq!(quoted_price_usd(&quote(r#"{"inUsdValue":0.6,"outAmount":"0"}"#), 6), None);
-        assert_eq!(quoted_price_usd(&quote(r#"{"outAmount":"5"}"#), 6), None);
-    }
-
-    #[test]
     fn unknown_liquidity_is_not_enough() {
         assert_eq!(low_liquidity(Some(68.4), 20.0), None);
         assert_eq!(low_liquidity(Some(20.0), 20.0), None);
-        assert!(low_liquidity(Some(1.81), 20.0).unwrap().contains("1.81 SOL no pool < 20 SOL"));
-        assert!(low_liquidity(None, 20.0).unwrap().starts_with("Liquidez insuficiente"));
+        assert!(low_liquidity(Some(1.81), 20.0).unwrap().contains("1.81 SOL in the pool < 20 SOL"));
+        assert!(low_liquidity(None, 20.0).unwrap().starts_with("Not enough liquidity"));
     }
 
     #[test]
@@ -1110,25 +1058,86 @@ mod tests {
         assert_eq!(holder_concentration(&[(pk(1), 5)], &HashSet::new(), 0), (0.0, 0.0));
     }
 
-    #[test]
-    fn price_impact_is_a_fraction() {
-        let mut u: UltraOrderResp =
-            serde_json::from_str(r#"{"priceImpact":-0.3535,"priceImpactPct":"-0.003535"}"#).unwrap();
-        assert!((impact_fraction(&u).unwrap() - 0.003535).abs() < 1e-12);
-        u.priceImpactPct = None; // fallback: percent -> fraction
-        assert!((impact_fraction(&u).unwrap() - 0.003535).abs() < 1e-12);
-        u.priceImpact = None;
-        assert_eq!(impact_fraction(&u), None);
+    fn settings() -> Settings {
+        // only what the verdicts below use
+        Settings {
+            rpc_url: String::new(),
+            ch_raw: String::new(),
+            ch_pass: String::new(),
+            ch_reject: String::new(),
+            ch_decisions: String::new(),
+            input_mint: WSOL_MINT.to_string(),
+            amount_lamports: 10_000_000,
+            taker_pubkey: String::new(),
+            jup_base: String::new(),
+            jup_api_key: String::new(),
+            allow_token_2022: token2022::Policy::SafeOnly,
+            require_lp_locked: false,
+            min_lp_locked_pct: 0.95,
+            max_top10_pct: 0.35,
+            max_price_impact: 0.15,
+            max_dev_wallet_pct: 0.03,
+            max_creator_tokens: 1,
+            max_round_trip_loss: 0.15,
+            min_liquidity_sol: 20.0,
+            excluded_holder_owners: HashSet::new(),
+            dev_wallet: None,
+            cooldown_secs: 0,
+        }
     }
 
     #[test]
-    fn insufficient_funds_keeps_the_quote() {
-        let u: UltraOrderResp = serde_json::from_str(
-            r#"{"errorCode":1,"errorMessage":"Insufficient funds","priceImpact":-0.18,"priceImpactPct":"-0.0018"}"#,
-        )
-        .unwrap();
-        assert!(is_insufficient_funds(&u));
-        assert!((impact_fraction(&u).unwrap() - 0.0018).abs() < 1e-12);
+    fn a_token_must_be_sellable() {
+        let judge = |buy: Option<QuoteError>, sell| {
+            let (mut found, mut metrics) = (Findings::default(), Metrics::default());
+            found.good(50);
+            judge_quotes(buy.as_ref(), sell, &settings(), &mut metrics, &mut found);
+            (found.blocked_by(), metrics.round_trip_loss)
+        };
+        let no = || QuoteError::NoTrade("HTTP 400: Failed to get quotes".into());
+        let down = || QuoteError::Unavailable("HTTP 503".into());
+
+        // a healthy pool, and the worst one measured
+        let (blocked, loss) = judge(None, Some(Ok(9_729_000)));
+        assert!(blocked.is_empty() && (loss.unwrap() - 0.0271).abs() < 1e-9);
+        assert_eq!(judge(None, Some(Ok(70_878))).0, ["cannot_sell"]);
+        // bought, and there is no way back
+        assert_eq!(judge(None, Some(Ok(0))).0, ["cannot_sell"]);
+        assert_eq!(judge(None, Some(Err(no()))).0, ["cannot_sell"]);
+        // Jupiter being down says nothing about the token, but is no reason to buy
+        assert_eq!(judge(None, Some(Err(down()))).0, ["no_quote"]);
+        assert_eq!(judge(Some(down()), None).0, ["no_quote"]);
+        assert_eq!(judge(Some(no()), None).0, ["no_quote"]);
+        // check turned off
+        assert!(judge(None, None).0.is_empty());
+    }
+
+    #[test]
+    fn creators_who_hold_a_lot_or_launch_a_lot_are_rejected() {
+        let judge = |creator: Option<f64>, dev: Option<f64>, tokens: Option<u64>, max_tokens: u64| {
+            let mut found = Findings::default();
+            let metrics = Metrics { creator_pct: creator, dev_wallet_pct: dev, creator_tokens_24h: tokens, ..Default::default() };
+            judge_creator(&metrics, 0.03, max_tokens, &mut found);
+            found.blocked_by()
+        };
+        assert!(judge(Some(0.0071), None, Some(1), 1).is_empty());
+        assert!(judge(None, None, None, 1).is_empty()); // not a Pump.fun token
+        assert_eq!(judge(Some(0.7931), None, Some(1), 1), ["creator_share"]);
+        assert_eq!(judge(Some(0.0), Some(0.05), None, 1), ["creator_share"]);
+        assert_eq!(judge(Some(0.0), None, Some(2), 1), ["serial_creator"]);
+        assert!(judge(Some(0.0), None, Some(2), 2).is_empty());
+        assert!(judge(Some(0.0), None, Some(50), 0).is_empty()); // turned off
+    }
+
+    #[test]
+    fn creator_is_read_from_a_real_pool() {
+        let line = include_str!("../tests/fixtures/pumpswap_pool_account.txt").trim();
+        let mut parts = line.split(' ');
+        let (creator, hex) = (parts.next().unwrap(), parts.next().unwrap());
+        let data: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        assert_eq!(pool_coin_creator(&data), Some(Pubkey::from_str(creator).unwrap()));
+        assert_eq!(pool_coin_creator(&data[..242]), None);
+        assert_eq!(pool_coin_creator(&[0; 301]), None);
     }
 
     #[test]

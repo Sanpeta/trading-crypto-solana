@@ -154,11 +154,8 @@ A plain string containing only the mint is also accepted.
 <summary><b><code>trade_signal</code></b> — risk-guard / position-manager → executor</summary>
 
 ```jsonc
-// BUY (risk-guard publishes just the mint as a plain string — treated as BUY)
-"<TOKEN_MINT>"
-
-// or explicit JSON
-{ "action": "BUY", "mint": "<TOKEN_MINT>" }
+// BUY (a plain string with only the mint is accepted too)
+{ "action": "BUY", "mint": "<TOKEN_MINT>", "source": "risk-guard" }
 
 // SELL — amount is in token base units (required)
 { "action": "SELL", "mint": "<TOKEN_MINT>", "amount": "813498" }
@@ -219,7 +216,8 @@ and without a fill they would sit there with no stop loss.
   "pass": false,
   "score": -32,
   "blocked_by": ["top10"],
-  "reasons": ["Top10 muito concentrado: 62.10% > 35.00%"],
+  "flags": [{ "code": "top10", "severity": "critical", "message": "Top 10 holders have 62.10% > 35.00%" }],
+  "reasons": ["Top 10 holders have 62.10% > 35.00%"],
   "metrics": {
     "token_program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
     "mint_authority": null,
@@ -228,24 +226,31 @@ and without a fill they would sit there with no stop loss.
     "decimals": 6,
     "top10_pct": 0.621,
     "pool_pct": 0.18,
+    "creator": "<CREATOR_WALLET>",
+    "creator_pct": 0.007,
+    "creator_tokens_24h": 1,
     "dev_wallet_pct": null,
     "price_usd": 0.0000198,
     "ultra_price_impact": 0.04,
     "ultra_slippage_bps": 300,
     "ultra_fees_sol": { "signature": 0.000005, "priority": 0.0001, "rent": 0.002, "est_total_in_plus_fees": 0.012105 },
+    "round_trip_loss": 0.027,
     "liquidity_sol": 68.4,
     "lp_mint_guess": "<LP_MINT>",
     "lp_locked_pct": 0.99
   }
 }
 ```
+
+`flags` lists everything the analysis noticed. `severity` is `critical` (rejects the token), `warn` (costs points) or
+`info`. Flag codes are stable, messages are not: match on `code`.
 </details>
 
 **Redis keys** (position-manager): `positions` (set of open mints) and `pos:<mint>` (hash: `amount`, `entryUsd`, `entryTs`, `peakPnlPct`).
 
 ## 🛡 Risk engine
 
-`risk-guard` starts each mint at score `0` and applies:
+`risk-guard` takes about a second per token. It starts each mint at score `0` and applies:
 
 | Check | Pass | Fail | Hard fail? |
 |---|---:|---:|:---:|
@@ -255,10 +260,12 @@ and without a fill they would sit there with no stop loss.
 | `freezeAuthority` revoked | +8 | −60 | ✅ |
 | Supply > 0 | — | −30 | |
 | Top-10 holders ≤ `MAX_TOP10_PCT` ¹ | +10 | −50 | ✅ |
-| Dev wallet ≤ `MAX_DEV_WALLET_PCT` (optional) | +3 | −25 | |
+| Creator holds ≤ `MAX_DEV_WALLET_PCT` of the supply ⁴ | +3 | −25 | ✅ |
+| Creator launched ≤ `MAX_CREATOR_TOKENS_24H` tokens in 24h ⁴ | — | −25 | ✅ |
 | Ultra price impact ≤ `MAX_PRICE_IMPACT` | +8 | −35 | ✅ |
 | SOL in the launch pool ≥ `MIN_LIQUIDITY_SOL` ³ | +5 | −40 | ✅ |
-| Ultra quote available | — | −10 / −3 | |
+| Jupiter quotes a BUY and a SELL | — | −10 | ✅ |
+| Buying and selling right back loses ≤ `MAX_ROUND_TRIP_LOSS` ⁵ | +5 | −50 | ✅ |
 | LP burned (incinerator) ≥ `MIN_LP_LOCKED_PCT` | +10 | −5 (or −40 if `REQUIRE_LP_LOCKED`) | if required |
 
 ¹ Token accounts owned by liquidity, not by people, are **excluded** from the top-10: the Raydium AMM V4
@@ -275,7 +282,17 @@ version doesn't know: transfer fees and hooks, permanent delegates, pausable min
 measured counts as insufficient. Of 44 graduations sampled, 18 had under 2 SOL left right after graduating; the other
 26 had more than 20.
 
+⁴ Pump.fun tokens only: the creator is recorded in the graduation pool. Launches are counted by your own bot, so the
+count starts when it does. In 180 graduations over 8.6 hours (January 2027), 28 of the 33 tokens from creators with more
+than one launch ended below 2 SOL of liquidity, against 78 of the 147 others.
+
+⁵ The tokens from the BUY quote are quoted back as a SELL. Healthy pools lose 1 to 3% to fees and impact, drained ones
+lost 15 to 99%. A token that Jupiter can't sell at all is rejected too. A quote is not a real sale, so this can't catch
+a token that blocks transfers only for some wallets; the authority and Token-2022 checks cover the known ways to do it.
+
 For graduated tokens the LP check passes: Pump.fun burns the pool's LP tokens at graduation.
+
+A token that can't be read after several tries is rejected with `analysis_failed`, so every token gets a decision.
 
 A mint is **approved** when there is **no hard fail** and the **score ≥ 0**. A per-mint cooldown
 (`MINT_COOLDOWN_SECS`) prevents re-analyzing the same token.
@@ -351,13 +368,13 @@ Or straight from Redis:
 
 ```bash
 # every risk decision, with reasons and metrics
-docker exec -it solana-redis redis-cli SUBSCRIBE trade_decisions
+scripts/redis-cli.sh SUBSCRIBE trade_decisions
 
 # executed trades / failed trades
-docker exec -it solana-redis redis-cli SUBSCRIBE trade_fills trade_errors
+scripts/redis-cli.sh SUBSCRIBE trade_fills trade_errors
 
 # open positions
-docker exec -it solana-redis redis-cli SMEMBERS positions
+scripts/redis-cli.sh SMEMBERS positions
 ```
 
 Stop everything with `docker compose down` (add `-v` to also wipe the Redis volume and the saved positions).
@@ -376,9 +393,9 @@ You can also push a token through by hand:
 
 ```bash
 # run the risk checks on any mint
-docker exec -it solana-redis redis-cli XADD trade_signal_raw '*' data '{"mint":"<ANY_TOKEN_MINT>"}'
+scripts/redis-cli.sh XADD trade_signal_raw '*' data '{"mint":"<ANY_TOKEN_MINT>"}'
 # simulate a buy
-docker exec -it solana-redis redis-cli XADD trade_signal '*' data '{"action":"BUY","mint":"<ANY_TOKEN_MINT>"}'
+scripts/redis-cli.sh XADD trade_signal '*' data '{"action":"BUY","mint":"<ANY_TOKEN_MINT>"}'
 ```
 
 ### Going live
@@ -402,7 +419,7 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 |---|:---:|---|---|
 | `SOLANA_RPC_URL` | ✅ | — | HTTP RPC endpoint |
 | `SOLANA_WSS_URL` | ✅ | — | WebSocket RPC endpoint |
-| `REDIS_ADDR` | | `redis://localhost:6379` | Redis URL |
+| `REDIS_ADDR` / `REDIS_PASSWORD` / `REDIS_DB` | | `redis://localhost:6379` | Redis |
 | `REDIS_CHANNEL` | | `trade_signal_raw` | Output channel |
 | `SCANNER_SOURCES` | | `raydium_v4` | Comma-separated: `pumpswap`, `raydium_v4` (the template ships with both) |
 | `RUST_LOG` | | — | Log level (`info` recommended) |
@@ -415,9 +432,9 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 |---|:---:|---|---|
 | `SOLANA_RPC_URL` | ✅ | — | HTTP RPC endpoint |
 | `RISK_TAKER_PUBKEY` | | — | **Public** key of the buying wallet (optional; improves the Ultra quote) |
-| `JUP_API_KEY` | | — | Jupiter API key (without it the liquidity check is skipped, −5) |
+| `JUP_API_KEY` | | — | Jupiter API key (raises the rate limit) |
 | `JUP_BASE` | | `https://api.jup.ag` | Jupiter base URL |
-| `REDIS_ADDR` | | `redis://localhost:6379` | Redis URL |
+| `REDIS_ADDR` / `REDIS_PASSWORD` / `REDIS_DB` | | `redis://localhost:6379` | Redis |
 | `TRADE_SIGNAL_RAW_CHANNEL` | | `trade_signal_raw` | Input channel |
 | `TRADE_SIGNAL_CHANNEL` | | `trade_signal` | Approved output |
 | `TRADE_REJECT_CHANNEL` | | `trade_reject` | Rejected output |
@@ -431,8 +448,10 @@ Full annotated templates live in each `*/.env.example`. Fractions are decimals: 
 | `ALLOW_TOKEN_2022` | | `false` | `safe` accepts only harmless extensions, `true` accepts all, `false` none (the template ships with `safe`) |
 | `REQUIRE_LP_LOCKED` | | `false` | Make the LP-burn check a hard fail |
 | `MIN_LP_LOCKED_PCT` | | `0.95` | Min share of LP held by the incinerator |
-| `DEV_WALLET_PUBKEY` | | — | Optional wallet to watch |
-| `MAX_DEV_WALLET_PCT` | | `0.03` | Max share held by that wallet |
+| `MAX_ROUND_TRIP_LOSS` | | `0.15` | Max share lost by buying and selling right back; `0` disables |
+| `MAX_DEV_WALLET_PCT` | | `0.03` | Max share of the supply held by the creator |
+| `DEV_WALLET_PUBKEY` | | — | One more wallet to hold to that limit |
+| `MAX_CREATOR_TOKENS_24H` | | `1` | Max tokens one creator may launch in 24h, this one included; `0` disables |
 | `MINT_COOLDOWN_SECS` | | `600` | Ignore repeated mints for N seconds |
 | `RUST_LOG` | | — | Log level |
 </details>
@@ -573,7 +592,7 @@ Outside Docker, point `REDIS_ADDR` to `localhost` (`redis://localhost:6379` for 
 - CI runs [gitleaks](https://github.com/gitleaks/gitleaks) on every push and PR; please install the
   pre-commit hook described in [CONTRIBUTING.md](CONTRIBUTING.md).
 - Redis is the control plane: **anyone who can publish to `trade_signal` can trade with your wallet.**
-  Never expose port 6379 publicly; set a password in production.
+  Never expose port 6379 publicly. Setting `REDIS_PASSWORD` in the root `.env` gives it to every service.
 - RPC URLs usually carry your API key in the query string — avoid pasting them in issues or logs.
 
 ### Account limits
@@ -603,7 +622,6 @@ Being honest about the current state helps contributors pick what to work on:
   hours (35 of 44 sampled), so positions are exposed to a sudden drain.
 - If the executor is killed between `/execute` and the on-chain confirmation, or `/execute` never answers, that trade's
   fill is not recorded, so its tokens have no stop loss. The money still counts against the daily spend.
-- `REDIS_PASSWORD` is not wired into the Rust services yet (use a `redis://:password@host:port` URL).
 - Test coverage is partial: the risk scoring (#27) and the exit rules (#28) are not covered yet.
 
 ## 🗺 Roadmap

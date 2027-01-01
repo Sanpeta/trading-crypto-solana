@@ -40,10 +40,10 @@ impl PoolSource for RaydiumV4 {
     /// The vaults are the instruction accounts owned by the Raydium authority.
     /// The LP mint never sits there.
     fn find_token(&self, tx: &Tx) -> Result<String, String> {
-        let parsed = Parsed::new(tx).ok_or("formato de transação inesperado")?;
-        let (init, _) = parsed.find(PROGRAM, INITIALIZE2).ok_or("não cria um pool Raydium V4")?;
+        let parsed = Parsed::new(tx).ok_or("unexpected transaction format")?;
+        let (init, _) = parsed.find(PROGRAM, INITIALIZE2).ok_or("does not create a Raydium V4 pool")?;
         let OptionSerializer::Some(balances) = &parsed.meta.post_token_balances else {
-            return Err("transação sem saldos de token".into());
+            return Err("transaction without token balances".into());
         };
 
         let mut tokens: Vec<&str> = balances
@@ -58,7 +58,7 @@ impl PoolSource for RaydiumV4 {
         match tokens[..] {
             [token] => Ok(token.to_string()),
             [] => Err("pool sem token novo".into()),
-            _ => Err("pool sem SOL, USDC ou USDT, token novo ambíguo".into()),
+            _ => Err("pool without SOL, USDC or USDT: can't tell which token is new".into()),
         }
     }
 }

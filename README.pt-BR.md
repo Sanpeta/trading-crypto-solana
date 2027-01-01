@@ -99,7 +99,7 @@ Os formatos JSON de cada canal estão em [Message contracts](README.md#-message-
 
 ## 🛡 Motor de risco
 
-Cada mint começa com score `0`. É **aprovado** quando **não há falha grave** e **score ≥ 0**.
+A análise leva cerca de um segundo por token. Cada mint começa com score `0`. É **aprovado** quando **não há falha grave** e **score ≥ 0**.
 
 | Checagem | Passa | Falha | Falha grave? |
 |---|---:|---:|:---:|
@@ -109,7 +109,10 @@ Cada mint começa com score `0`. É **aprovado** quando **não há falha grave**
 | `freezeAuthority` revogada | +8 | −60 | ✅ |
 | Supply > 0 | — | −30 | |
 | Top-10 holders ≤ `MAX_TOP10_PCT` ¹ | +10 | −50 | ✅ |
-| Dev wallet ≤ `MAX_DEV_WALLET_PCT` (opcional) | +3 | −25 | |
+| Criador tem ≤ `MAX_DEV_WALLET_PCT` do supply ³ | +3 | −25 | ✅ |
+| Criador lançou ≤ `MAX_CREATOR_TOKENS_24H` tokens em 24h ³ | — | −25 | ✅ |
+| Jupiter cota a compra e a venda | — | −10 | ✅ |
+| Comprar e vender na hora perde ≤ `MAX_ROUND_TRIP_LOSS` ⁴ | +5 | −50 | ✅ |
 | Price impact Ultra ≤ `MAX_PRICE_IMPACT` | +8 | −35 | ✅ |
 | SOL no pool de lançamento ≥ `MIN_LIQUIDITY_SOL` | +5 | −40 | ✅ |
 | LP queimado ≥ `MIN_LP_LOCKED_PCT` | +10 | −5 (ou −40 com `REQUIRE_LP_LOCKED`) | se exigido |
@@ -121,6 +124,16 @@ guardar metade do supply lá e sacar depois.
 
 ² Todo token atual da Pump.fun é Token-2022, então `false` rejeita todos. `safe` aceita só quando todas as extensões
 são descritivas (metadados, grupos); o resto é rejeitado, inclusive tipos desconhecidos.
+
+³ Só para tokens da Pump.fun: o criador fica gravado no pool de graduação. Quem conta os lançamentos é o seu próprio
+bot, então a contagem começa quando ele começa. Em 180 graduações ao longo de 8,6 horas (janeiro de 2027), 28 dos 33
+tokens de criadores com mais de um lançamento terminaram com menos de 2 SOL de liquidez, contra 78 dos outros 147.
+
+⁴ Os tokens da cotação de compra são cotados de volta como venda. Pools saudáveis perdem de 1 a 3% com taxas e impacto;
+os esvaziados perderam de 15 a 99%. Um token que a Jupiter não consegue vender também é rejeitado. Uma cotação não é uma
+venda real, então isso não pega um token que bloqueia só algumas carteiras.
+
+Um token que não pôde ser lido depois de várias tentativas é rejeitado com `analysis_failed`: todo token tem decisão.
 
 ### O filtro está acertando?
 
@@ -167,9 +180,9 @@ Acompanhe pelo dashboard em **http://localhost:8080** (para ver sem mainnet:
 `docker compose up -d redis dashboard && scripts/demo-events.sh --seed-positions`). Ou direto no Redis:
 
 ```bash
-docker exec -it solana-redis redis-cli SUBSCRIBE trade_decisions   # decisões de risco
-docker exec -it solana-redis redis-cli SUBSCRIBE trade_fills trade_errors  # trades executados / falhos
-docker exec -it solana-redis redis-cli SMEMBERS positions          # posições abertas
+scripts/redis-cli.sh SUBSCRIBE trade_decisions   # decisões de risco
+scripts/redis-cli.sh SUBSCRIBE trade_fills trade_errors  # trades executados / falhos
+scripts/redis-cli.sh SMEMBERS positions          # posições abertas
 ```
 
 ### 🧪 Paper trading (DRY_RUN)
@@ -180,8 +193,8 @@ a cotação vira um fill simulado com `"dryRun": true`, e o position-manager aco
 Não precisa de chave privada, carteira nem RPC no executor.
 
 ```bash
-docker exec -it solana-redis redis-cli XADD trade_signal_raw '*' data '{"mint":"<QUALQUER_MINT>"}'            # checagem de risco
-docker exec -it solana-redis redis-cli XADD trade_signal '*' data '{"action":"BUY","mint":"<QUALQUER_MINT>"}' # compra simulada
+scripts/redis-cli.sh XADD trade_signal_raw '*' data '{"mint":"<QUALQUER_MINT>"}'            # checagem de risco
+scripts/redis-cli.sh XADD trade_signal '*' data '{"action":"BUY","mint":"<QUALQUER_MINT>"}' # compra simulada
 ```
 
 **Para operar de verdade:** crie uma carteira quente dedicada, coloque a chave no `solana-executor/.env`,
@@ -204,7 +217,7 @@ As tabelas completas (obrigatório / padrão) estão no [README em inglês](READ
 - **Só o `solana-executor` vê a chave privada.** Os outros usam apenas chaves públicas.
 - Arquivos `.env` são ignorados pelo git e pelo Docker — as chaves entram em runtime, nunca na imagem.
 - O CI roda [gitleaks](https://github.com/gitleaks/gitleaks) em todo push e PR; instale o hook de pre-commit do [CONTRIBUTING.md](CONTRIBUTING.md).
-- O Redis é o plano de controle: **quem publica em `trade_signal` opera a sua carteira.** Nunca exponha a porta 6379.
+- O Redis é o plano de controle: **quem publica em `trade_signal` opera a sua carteira.** Nunca exponha a porta 6379. Definir `REDIS_PASSWORD` no `.env` da raiz passa a senha para todos os serviços.
 - URLs de RPC costumam carregar a API key na query string — não cole em issues nem logs.
 
 Vulnerabilidades: veja [SECURITY.md](SECURITY.md).
@@ -231,7 +244,6 @@ não entram na conta. Rode um único executor por carteira.
   (35 de 44 amostrados), então as posições ficam expostas a um esvaziamento repentino.
 - Se o executor for morto entre o `/execute` e a confirmação on-chain, ou se o `/execute` nunca responder, o fill
   daquele trade não é registrado e os tokens ficam sem stop loss. O valor ainda conta no gasto diário.
-- `REDIS_PASSWORD` ainda não está ligado nos serviços Rust (use `redis://:senha@host:porta`).
 - A cobertura de testes é parcial: faltam o score de risco (#27) e as regras de saída (#28).
 
 ## 🗺 Roadmap

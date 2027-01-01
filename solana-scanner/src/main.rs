@@ -35,27 +35,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenv().ok();
     env_logger::init();
 
-    // 1. Configuração
-    let rpc_url = env::var("SOLANA_RPC_URL").expect("SOLANA_RPC_URL não definido");
-    let wss_url = env::var("SOLANA_WSS_URL").expect("SOLANA_WSS_URL não definido");
-    let redis_addr = env::var("REDIS_ADDR").unwrap_or("redis://localhost:6379".to_string());
+    // 1. Settings
+    let rpc_url = env::var("SOLANA_RPC_URL").expect("SOLANA_RPC_URL is not set");
+    let wss_url = env::var("SOLANA_WSS_URL").expect("SOLANA_WSS_URL is not set");
     let sources = sources::parse(&env::var("SCANNER_SOURCES").unwrap_or_default())?;
     let bus = streams::StreamCfg::from_env();
     let out_channel = Arc::new(env::var("REDIS_CHANNEL").unwrap_or("trade_signal_raw".to_string()));
 
-    info!("🚀 Iniciando Scanner Rust...");
+    info!("🚀 Scanner starting");
     
-    // 2. Conectar ao Redis (MODO ASYNC)
-    // Usamos get_multiplexed_async_connection que permite clonar a conexão
-    let client = redis::Client::open(redis_addr.clone())?;
+    // 2. Redis (a multiplexed connection can be cloned)
+    let client = streams::open_client()?;
     let multiplexed_con = client.get_multiplexed_async_connection().await?;
-    info!("✅ Redis Async conectado");
+    info!("✅ Redis connected: {}", streams::redis_address());
 
-    // 3. Clientes Solana
+    // 3. Solana clients
     let rpc_client = Arc::new(RpcClient::new_with_timeout(rpc_url, RPC_TIMEOUT));
     let pubsub_client = PubsubClient::new(&wss_url).await?;
 
-    // 4. Uma inscrição por fonte, todas na mesma conexão
+    // 4. One subscription per source, all on one connection
     let mut subscriptions = vec![];
     for source in sources {
         let (stream, _unsubscribe) = pubsub_client
@@ -66,12 +64,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             )
             .await?;
-        info!("📡 Escutando {}...", source.name());
+        info!("📡 Listening to {}", source.name());
         subscriptions.push(stream.map(move |response| (source, response.value)));
     }
     let mut events = select_all(subscriptions);
 
-    // 5. Loop Infinito
+    // 5. Forever
     while let Some((source, event)) = events.next().await {
         // a failed transaction created no pool
         if event.err.is_some() {
@@ -79,24 +77,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if source.may_create_pool(&event.logs) {
-            info!("🔎 [{}] Possível lançamento: {}", source.name(), event.signature);
+            info!("🔎 [{}] Possible launch: {}", source.name(), event.signature);
 
             let rpc = rpc_client.clone();
-            // Agora podemos clonar a conexão Redis porque ela é multiplexada (thread-safe)
             let mut r_con = multiplexed_con.clone();
             let channel = out_channel.clone();
             let bus = bus.clone();
 
             tokio::spawn(async move {
                 if let Err(e) = process_new_pool(source, &rpc, &mut r_con, &bus, &channel, event.signature).await {
-                    error!("Erro no processamento: {}", scrub_secrets(&e.to_string()));
+                    error!("launch not processed: {}", scrub_secrets(&e.to_string()));
                 }
             });
         }
     }
 
     // The process manager (docker compose) restarts the scanner.
-    Err("a conexão WebSocket com o RPC foi encerrada".into())
+    Err("the WebSocket connection to the RPC was closed".into())
 }
 
 async fn process_new_pool(
@@ -116,16 +113,16 @@ async fn process_new_pool(
 
     let tx = retry::retry(FETCH_TX, || rpc.get_transaction_with_config(&signature, config))
         .await
-        .map_err(|e| format!("pool perdido, transação {sig_str} não pôde ser lida: {e}"))?;
+        .map_err(|e| format!("pool lost, transaction {sig_str} could not be read: {e}"))?;
 
     let token = match source.find_token(&tx) {
         Ok(token) => token,
         Err(reason) => {
-            info!("⏭️ [{}] {sig_str} ignorada: {reason}", source.name());
+            info!("⏭️ [{}] {sig_str} skipped: {reason}", source.name());
             return Ok(());
         }
     };
-    info!("🔥 [{}] NOVA MOEDA: {token}", source.name());
+    info!("🔥 [{}] NEW TOKEN: {token}", source.name());
 
     #[derive(serde::Serialize)]
     struct RawSignalMsg {

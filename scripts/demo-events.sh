@@ -10,7 +10,7 @@
 # will try to manage the demo positions.
 set -euo pipefail
 
-REDIS_CLI=${REDIS_CLI:-"docker exec -i solana-redis redis-cli"}
+REDIS_CLI=${REDIS_CLI:-"$(dirname "$0")/redis-cli.sh"}
 r() { $REDIS_CLI "$@" >/dev/null; }
 now=$(date +%s)
 

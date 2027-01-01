@@ -32,9 +32,9 @@ services:
     env_file:
       - solana-scanner/.env
     environment:
-      # dentro do docker compose, NÃO use localhost:
+      # inside docker compose, not localhost:
       REDIS_ADDR: redis://redis:6379
-      # canal de saída do scanner:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       REDIS_CHANNEL: trade_signal_raw
     depends_on:
       redis:
@@ -51,6 +51,7 @@ services:
       - risk-guard/.env
     environment:
       REDIS_ADDR: redis://redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
 
       TRADE_SIGNAL_RAW_CHANNEL: trade_signal_raw
       TRADE_SIGNAL_CHANNEL: trade_signal
@@ -70,13 +71,11 @@ services:
     env_file:
       - solana-executor/.env
     environment:
-      # executor (Go) quer host:port
       REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
 
-      # canal que ele consome (BUY/SELL)
       TRADE_SIGNAL_CHANNEL: trade_signal
 
-      # canal onde ele publica fills (BUY/SELL executados)
       TRADE_FILLS_CHANNEL: trade_fills
     depends_on:
       redis:
@@ -93,6 +92,7 @@ services:
       - position-manager/.env
     environment:
       REDIS_ADDR: redis://redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       TRADE_FILLS_CHANNEL: trade_fills
       TRADE_SIGNAL_CHANNEL: trade_signal
     depends_on:
@@ -111,6 +111,7 @@ services:
         required: false
     environment:
       REDIS_ADDR: redis://redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
     ports:
       # bound to localhost only: the dashboard has no authentication
       - "127.0.0.1:${DASHBOARD_PORT:-8080}:8080"
@@ -147,6 +148,7 @@ services:
         required: false
     environment:
       REDIS_ADDR: redis://redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       PGHOST: postgres
       PGUSER: solana
       PGPASSWORD: ${POSTGRES_PASSWORD:-solana}

@@ -5,7 +5,39 @@
 
 use redis::aio::MultiplexedConnection;
 use redis::streams::{StreamReadOptions, StreamReadReply};
-use redis::{AsyncCommands, RedisResult};
+use redis::{AsyncCommands, IntoConnectionInfo, RedisResult};
+
+/// REDIS_ADDR as a full URL: a plain `host:port` is accepted too.
+fn redis_url() -> String {
+    let addr = std::env::var("REDIS_ADDR").unwrap_or_default();
+    match addr.trim() {
+        "" => "redis://localhost:6379".to_string(),
+        v if v.contains("://") => v.to_string(),
+        v => format!("redis://{v}"),
+    }
+}
+
+/// Where Redis is, without the user and password: safe to log.
+pub fn redis_address() -> String {
+    let url = redis_url();
+    match url.split_once("://") {
+        Some((scheme, rest)) => format!("{scheme}://{}", rest.rsplit('@').next().unwrap_or(rest)),
+        None => url,
+    }
+}
+
+/// Opens REDIS_ADDR. REDIS_PASSWORD and REDIS_DB win over what the URL says.
+pub fn open_client() -> RedisResult<redis::Client> {
+    let mut info = redis_url().into_connection_info()?;
+    let env = |key: &str| std::env::var(key).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if let Some(password) = env("REDIS_PASSWORD") {
+        info.redis.password = Some(password);
+    }
+    if let Some(db) = env("REDIS_DB").and_then(|v| v.parse().ok()) {
+        info.redis.db = db;
+    }
+    redis::Client::open(info)
+}
 
 #[derive(Debug, Clone)]
 pub struct StreamCfg {
@@ -113,6 +145,27 @@ pub fn next_cursor(cursor: &str, batch: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(unused_unsafe)] // unsafe since the 2024 edition
+    fn redis_settings() {
+        // one test, because the environment is shared by all of them
+        let set = |addr: &str, password: &str, db: &str| unsafe {
+            std::env::set_var("REDIS_ADDR", addr);
+            std::env::set_var("REDIS_PASSWORD", password);
+            std::env::set_var("REDIS_DB", db);
+        };
+        let info = || open_client().unwrap().get_connection_info().redis.clone();
+
+        set("redis://redis:6379", "", "");
+        assert_eq!((info().password, info().db), (None, 0));
+        set("redis:6379", "s3cr3t", "2");
+        assert_eq!((info().password, info().db), (Some("s3cr3t".into()), 2));
+        assert_eq!(redis_address(), "redis://redis:6379");
+        set("redis://user:in-url@redis:6379/1", "", "");
+        assert_eq!((info().password, info().db), (Some("in-url".into()), 1));
+        assert_eq!(redis_address(), "redis://redis:6379/1");
+    }
 
     #[test]
     fn cursor_advances_through_pending_then_switches_to_new() {

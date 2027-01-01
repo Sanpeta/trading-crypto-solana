@@ -103,6 +103,7 @@ jobs:
           cmp solana-executor/streams.go position-manager/streams.go
           cmp solana-executor/streams.go dashboard/streams.go
           cmp risk-guard/src/streams.rs solana-scanner/src/streams.rs
+          cmp risk-guard/src/retry.rs solana-scanner/src/retry.rs
 
   compose:
     name: docker compose config
