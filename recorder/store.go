@@ -165,6 +165,7 @@ func (s *Store) SaveFill(ctx context.Context, id, payload string) error {
 		InAmount, OutAmount     string
 		InUsdValue, OutUsdValue float64
 		DryRun, Unconfirmed     bool
+		Reason                  string
 	}
 	if err := decode(payload, &f); err != nil {
 		return err
@@ -172,10 +173,10 @@ func (s *Store) SaveFill(ctx context.Context, id, payload string) error {
 	if f.Mint == "" || (f.Action != "BUY" && f.Action != "SELL") {
 		return fmt.Errorf("%w: action %q, mint %q", errBadMessage, f.Action, f.Mint)
 	}
-	_, err := s.db.Exec(ctx, `INSERT INTO trades (stream_id, ts, action, mint, in_amount, out_amount, in_usd, out_usd, signature, dry_run, unconfirmed)
-		VALUES ($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING`,
+	_, err := s.db.Exec(ctx, `INSERT INTO trades (stream_id, ts, action, mint, in_amount, out_amount, in_usd, out_usd, signature, dry_run, unconfirmed, reason)
+		VALUES ($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING`,
 		id, streamTime(id), f.Action, f.Mint, amountOrNull(f.InAmount), amountOrNull(f.OutAmount), f.InUsdValue, f.OutUsdValue,
-		orNull(f.Signature), f.DryRun, f.Unconfirmed)
+		orNull(f.Signature), f.DryRun, f.Unconfirmed, orNull(f.Reason))
 	return err
 }
 

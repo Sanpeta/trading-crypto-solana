@@ -57,6 +57,13 @@ func TestPositionFromHash(t *testing.T) {
 	if p.LastUsd != nil {
 		t.Fatalf("lastUsd should be nil when missing")
 	}
+	if p.SoldPct != 0 { // stored by 0.2.0, without initialAmount
+		t.Fatalf("soldPct = %v", p.SoldPct)
+	}
+	p = positionFromHash("M", map[string]string{"initialAmount": "400", "amount": "100", "realizedUsd": "3.5"})
+	if p.SoldPct != 0.75 || p.RealizedUsd != 3.5 {
+		t.Fatalf("partial sale: %+v", p)
+	}
 }
 
 func TestIDLess(t *testing.T) {

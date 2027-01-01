@@ -43,7 +43,7 @@ type Limits struct {
 func loadLimits(inputMint string) (Limits, error) {
 	open, err := strconv.ParseUint(envOr("MAX_OPEN_POSITIONS", "5"), 10, 31)
 	if err != nil {
-		return Limits{}, fmt.Errorf("MAX_OPEN_POSITIONS inválido (inteiro >= 0): %w", err)
+		return Limits{}, fmt.Errorf("invalid MAX_OPEN_POSITIONS (a whole number, 0 or more): %w", err)
 	}
 	spend, err := parseSol("MAX_DAILY_SPEND_SOL", "1")
 	if err != nil {
@@ -54,7 +54,7 @@ func loadLimits(inputMint string) (Limits, error) {
 		return Limits{}, err
 	}
 	if inputMint != wsolMint && (spend > 0 || loss > 0) {
-		return Limits{}, fmt.Errorf("MAX_DAILY_SPEND_SOL e MAX_DAILY_LOSS_SOL só funcionam com INPUT_MINT=%s; coloque 0 nos dois para operar com outra moeda", wsolMint)
+		return Limits{}, fmt.Errorf("MAX_DAILY_SPEND_SOL and MAX_DAILY_LOSS_SOL only work with INPUT_MINT=%s; set both to 0 to trade with another token", wsolMint)
 	}
 	return Limits{MaxOpenPositions: int(open), MaxDailySpend: spend, MaxDailyLoss: loss}, nil
 }
@@ -62,7 +62,7 @@ func loadLimits(inputMint string) (Limits, error) {
 func parseSol(key, def string) (uint64, error) {
 	v, err := strconv.ParseFloat(envOr(key, def), 64)
 	if err != nil || math.IsNaN(v) || v < 0 || v > 1e9 {
-		return 0, fmt.Errorf("%s inválido (número >= 0)", key)
+		return 0, fmt.Errorf("invalid %s (a number, 0 or more)", key)
 	}
 	return uint64(math.Round(v * lamportsPerSol)), nil
 }
@@ -80,7 +80,17 @@ type Trade struct {
 	BoughtAt int64  `json:"boughtAt"`
 	Cost     uint64 `json:"cost"`               // lamports
 	ClosedAt int64  `json:"closedAt,omitempty"` // 0 while open
-	Proceeds uint64 `json:"proceeds,omitempty"` // lamports
+	Proceeds uint64 `json:"proceeds,omitempty"` // lamports, partial sales included
+	Tokens   uint64 `json:"tokens,omitempty"`   // bought, in base units (0 = unknown)
+	Sold     uint64 `json:"sold,omitempty"`     // of those
+}
+
+// left is the share of the tokens still held, from 0 to 1.
+func (t Trade) left() float64 {
+	if t.Tokens == 0 {
+		return 1
+	}
+	return max(0, 1-float64(t.Sold)/float64(t.Tokens))
 }
 
 // OpenPosition is what position-manager knows about a position.
@@ -100,6 +110,8 @@ type guardStore interface {
 	PutTrade(ctx context.Context, id string, t Trade) error
 	DeleteTrades(ctx context.Context, ids ...string) error
 	Positions(ctx context.Context) ([]OpenPosition, error)
+	SaleDone(ctx context.Context, id string) (bool, error)
+	PutSaleDone(ctx context.Context, id string) error
 }
 
 // Guard decides whether a BUY may go ahead. It assumes a single executor per
@@ -229,13 +241,15 @@ func (t Trade) value(byMint map[string]OpenPosition, now time.Time) float64 {
 	}
 	fresh := func(ts int64) bool { return now.Sub(time.Unix(ts, 0)) <= markMaxAge }
 	p, tracked := byMint[t.Mint]
+	received, held := float64(t.Proceeds), float64(t.Cost)*t.left()
 	switch {
 	case tracked && p.LastTs != 0 && fresh(p.LastTs) && p.EntryUsd > 0:
-		return float64(t.Cost) * p.LastUsd / p.EntryUsd
+		// EntryUsd is also the cost of what is left
+		return received + held*p.LastUsd/p.EntryUsd
 	case fresh(t.BoughtAt):
-		return float64(t.Cost) // just bought, not priced yet
+		return received + held // just bought, not priced yet
 	default:
-		return 0
+		return received
 	}
 }
 
@@ -270,36 +284,43 @@ const (
 	Bought
 )
 
-// Settle records how a reserved BUY ended.
-func (g *Guard) Settle(ctx context.Context, id string, outcome Outcome) {
+// Settle records how a reserved BUY ended, and how many tokens it got.
+func (g *Guard) Settle(ctx context.Context, id string, outcome Outcome, tokens uint64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	var err error
 	switch outcome {
 	case NothingBought:
 		err = g.store.DeleteTrades(ctx, id)
-	case MaybeBought:
+	default:
 		var trades map[string]Trade
 		if trades, err = g.store.Trades(ctx); err == nil {
 			if t, ok := trades[id]; ok {
-				t.ClosedAt, t.Proceeds = g.now().Unix(), t.Cost
+				t.Tokens = tokens
+				if outcome == MaybeBought {
+					t.ClosedAt, t.Proceeds = g.now().Unix(), t.Cost
+				}
 				err = g.store.PutTrade(ctx, id, t)
 			}
 		}
 	}
 	if err != nil {
 		// The reservation stays, so the limits err on the strict side.
-		log.Printf("⚠️ limites: não consegui atualizar %s: %v", id, err)
+		log.Printf("⚠️ limits: could not update %s: %v", id, err)
 	}
 }
 
-// Sold closes the trades of a mint. Proceeds go to the most recent one.
-func (g *Guard) Sold(ctx context.Context, mint string, proceeds uint64) {
+// allSold absorbs rounding: this share of the tokens counts as all of them.
+const allSold = 0.995
+
+// Sold records a sale of `tokens` (0 = unknown, counts as everything). Proceeds
+// go to the most recent trade of the mint; selling the rest closes them all.
+func (g *Guard) Sold(ctx context.Context, mint string, tokens, proceeds uint64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	trades, err := g.store.Trades(ctx)
 	if err != nil {
-		log.Printf("⚠️ limites: não consegui registrar a venda de %s: %v", mint, err)
+		log.Printf("⚠️ limits: sale of %s not recorded: %v", mint, err)
 		return
 	}
 	latest := ""
@@ -308,17 +329,48 @@ func (g *Guard) Sold(ctx context.Context, mint string, proceeds uint64) {
 			latest = id
 		}
 	}
+	if latest == "" {
+		return
+	}
+	t := trades[latest]
+	t.Proceeds += proceeds
+	t.Sold += tokens
+	over := tokens == 0 || t.Tokens == 0 || float64(t.Sold) >= float64(t.Tokens)*allSold
+	trades[latest] = t
 	for id, t := range trades {
-		if t.Mint != mint || t.ClosedAt != 0 {
+		if t.Mint != mint || t.ClosedAt != 0 || (!over && id != latest) {
 			continue
 		}
-		t.ClosedAt = g.now().Unix()
-		if id == latest {
-			t.Proceeds = proceeds
+		if over {
+			t.ClosedAt = g.now().Unix()
 		}
 		if err := g.store.PutTrade(ctx, id, t); err != nil {
-			log.Printf("⚠️ limites: não consegui registrar a venda de %s: %v", mint, err)
+			log.Printf("⚠️ limits: sale of %s not recorded: %v", mint, err)
 		}
+	}
+}
+
+// AlreadySold reports whether this decision to sell was already carried out.
+// Selling a part twice would leave position-manager with a wrong amount. When
+// in doubt the answer is no: not selling is the bigger risk.
+func (g *Guard) AlreadySold(ctx context.Context, id string) bool {
+	if id == "" {
+		return false
+	}
+	done, err := g.store.SaleDone(ctx, id)
+	if err != nil {
+		log.Printf("⚠️ could not check if %s was already sold: %v", id, err)
+	}
+	return done
+}
+
+// MarkSold remembers that a decision to sell was carried out.
+func (g *Guard) MarkSold(ctx context.Context, id string) {
+	if id == "" {
+		return
+	}
+	if err := g.store.PutSaleDone(ctx, id); err != nil {
+		log.Printf("⚠️ sale %s not remembered: %v", id, err)
 	}
 }
 
@@ -330,14 +382,14 @@ func sol(lamports float64) string {
 func (l Limits) Describe() string {
 	part := func(on bool, name, value string) string {
 		if !on {
-			return name + ": SEM LIMITE"
+			return name + ": NO LIMIT"
 		}
 		return name + ": " + value
 	}
 	return strings.Join([]string{
-		part(l.MaxOpenPositions > 0, "posições abertas", strconv.Itoa(l.MaxOpenPositions)),
-		part(l.MaxDailySpend > 0, "gasto em 24h", sol(float64(l.MaxDailySpend))+" SOL"),
-		part(l.MaxDailyLoss > 0, "perda em 24h", sol(float64(l.MaxDailyLoss))+" SOL"),
+		part(l.MaxOpenPositions > 0, "open positions", strconv.Itoa(l.MaxOpenPositions)),
+		part(l.MaxDailySpend > 0, "spent in 24h", sol(float64(l.MaxDailySpend))+" SOL"),
+		part(l.MaxDailyLoss > 0, "lost in 24h", sol(float64(l.MaxDailyLoss))+" SOL"),
 	}, " | ")
 }
 
@@ -387,6 +439,15 @@ func (s *redisGuardStore) PutTrade(ctx context.Context, id string, t Trade) erro
 
 func (s *redisGuardStore) DeleteTrades(ctx context.Context, ids ...string) error {
 	return s.rdb.HDel(ctx, s.tradesKey, ids...).Err()
+}
+
+func (s *redisGuardStore) SaleDone(ctx context.Context, id string) (bool, error) {
+	n, err := s.rdb.Exists(ctx, "sell:done:"+id).Result()
+	return n > 0, err
+}
+
+func (s *redisGuardStore) PutSaleDone(ctx context.Context, id string) error {
+	return s.rdb.Set(ctx, "sell:done:"+id, 1, 24*time.Hour).Err()
 }
 
 func (s *redisGuardStore) Positions(ctx context.Context) ([]OpenPosition, error) {

@@ -45,6 +45,9 @@ type PositionView struct {
 	LastPnlPct *float64 `json:"lastPnlPct,omitempty"`
 	LastTs     int64    `json:"lastTs,omitempty"`
 	DryRun     bool     `json:"dryRun"`
+	// Partial sales: how much of the original amount, and for how much.
+	SoldPct     float64 `json:"soldPct,omitempty"`
+	RealizedUsd float64 `json:"realizedUsd,omitempty"`
 }
 
 // Hub keeps a ring buffer of recent events and fans them out to SSE clients.
@@ -337,6 +340,10 @@ func positionFromHash(mint string, h map[string]string) PositionView {
 		return &v
 	}
 	dry, _ := strconv.ParseBool(h["dryRun"])
+	sold := 0.0
+	if initial := f("initialAmount"); initial > 0 {
+		sold = max(0, 1-f("amount")/initial)
+	}
 	return PositionView{
 		Mint:       mint,
 		Amount:     h["amount"],
@@ -347,6 +354,9 @@ func positionFromHash(mint string, h map[string]string) PositionView {
 		LastPnlPct: opt("lastPnlPct"),
 		LastTs:     i("lastTs"),
 		DryRun:     dry,
+
+		SoldPct:     sold,
+		RealizedUsd: f("realizedUsd"),
 	}
 }
 

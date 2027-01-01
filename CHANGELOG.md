@@ -19,7 +19,18 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - `REDIS_PASSWORD` in the root `.env` now protects Redis for every service, the
   Rust ones included (#29), and the `make` targets keep working with it.
 
+- **Laddered take profit** (#61): `TAKE_PROFIT_LADDER=0.30:0.50,0.80:0.25`
+  sells half at +30%, a quarter at +80% and lets the rest ride.
+- **Breakeven stop** (#61): `BREAKEVEN_AFTER_PCT` moves the stop to zero once
+  the profit has been that high.
+- **Partial sells** (#60), from the signal to the account limits, the dashboard
+  and the recorder. The `positions` view now adds up every sale of a position.
+- Fills carry a `reason`, and the recorder keeps it.
+
 ### Changed
+- A SELL that failed is retried after 2s (then 4, 8…) instead of 30s. A stop
+  loss can't wait.
+- Executor and position-manager messages are in English (#33).
 - Analyzing a token takes about a second, half of what the same checks took one
   after the other.
 - The dev wallet limit now rejects the token. It only cost points before, never
@@ -31,6 +42,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
   has always accepted both.
 
 ### Fixed
+- When Jupiter's `/execute` didn't answer, the executor gave up on a trade that
+  may have gone through, leaving tokens with no stop loss. It now looks for the
+  transaction on-chain. (Trades where Jupiter pays the fee are the exception.)
+- A late retry can no longer sell the same position twice.
+- position-manager reports tokens it can't price, instead of staying silent
+  while they have no stop loss.
 - RPC errors no longer make a token vanish without a decision: reads are
   retried, and if they keep failing it is rejected with `analysis_failed`.
 

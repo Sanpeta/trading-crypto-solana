@@ -154,6 +154,8 @@ function onDecision(d, ts) {
   const facts = [
     m.top10_pct != null && `top10 ${pct(m.top10_pct).replace('+', '')}`,
     m.pool_pct != null && `pool ${pct(m.pool_pct).replace('+', '')}`,
+    m.liquidity_sol != null && `liquidity ${m.liquidity_sol.toFixed(1)} SOL`,
+    m.round_trip_loss != null && `round trip ${pct(-m.round_trip_loss)}`,
     m.ultra_price_impact != null && `impact ${pct(m.ultra_price_impact).replace('+', '')}`,
     m.lp_locked_pct != null && `LP burned ${pct(m.lp_locked_pct).replace('+', '')}`,
   ].filter(Boolean).join(' · ');
@@ -169,6 +171,7 @@ function onFill(f, ts) {
     badge(isBuy ? 'b-buy' : 'b-sell', (f.action || '?').toUpperCase()),
     f.dryRun ? badge('b-dry', 'DRY') : null,
     f.unconfirmed ? badge('b-error', 'UNCONFIRMED') : null,
+    f.reason ? el('span', { class: 'score', text: f.reason.replaceAll('_', ' ') }) : null,
     tokenLink(f.mint), el('span', { class: 'time', text: hhmmss(ts) }));
   const sub = el('div', { class: 'sub' },
     `in ${f.inAmount} (${usd(f.inUsdValue)}) → out ${f.outAmount} (${usd(f.outUsdValue)}) · `, txLink(f.signature));
@@ -197,9 +200,10 @@ function onPositions(ps) {
       el('td', { text: usd(p.entryUsd) }),
       el('td', { text: usd(p.lastUsd) }),
       el('td', { class: pnl == null ? '' : pnl >= 0 ? 'pos' : 'neg', text: pct(pnl) }),
-      el('td', { text: pct(p.peakPnlPct) }));
+      el('td', { text: pct(p.peakPnlPct) }),
+      el('td', { text: p.soldPct ? `${Math.round(p.soldPct * 100)}% for ${usd(p.realizedUsd)}` : '—' }));
   });
-  const head = el('tr', {}, ...['Token', 'Age', 'Entry', 'Now', 'PnL', 'Peak'].map(h => el('th', { text: h })));
+  const head = el('tr', {}, ...['Token', 'Age', 'Entry', 'Now', 'PnL', 'Peak', 'Sold'].map(h => el('th', { text: h })));
   box.replaceChildren(el('table', {}, el('thead', {}, head), el('tbody', {}, ...rows)));
 }
 

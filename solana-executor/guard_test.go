@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,7 @@ type memGuardStore struct {
 	positions []OpenPosition
 	failRead  bool
 	failWrite bool
+	sold      map[string]bool
 }
 
 var errStore = errors.New("redis down")
@@ -63,6 +65,22 @@ func (m *memGuardStore) DeleteTrades(_ context.Context, ids ...string) error {
 	for _, id := range ids {
 		delete(m.trades, id)
 	}
+	return nil
+}
+
+func (m *memGuardStore) SaleDone(_ context.Context, id string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sold[id], m.lockedErr(m.failRead)
+}
+
+func (m *memGuardStore) PutSaleDone(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sold == nil {
+		m.sold = map[string]bool{}
+	}
+	m.sold[id] = true
 	return nil
 }
 
@@ -198,27 +216,103 @@ func TestSettleAndSold(t *testing.T) {
 	g := testGuard(Limits{MaxOpenPositions: 1, MaxDailySpend: 250}, store)
 
 	id, _ := g.Reserve(ctx, "A", 100)
-	g.Settle(ctx, id, NothingBought)
+	g.Settle(ctx, id, NothingBought, 0)
 	if len(store.trades) != 0 {
 		t.Fatal("a BUY that never happened must give everything back")
 	}
 
 	id, _ = g.Reserve(ctx, "B", 100)
-	g.Settle(ctx, id, MaybeBought) // slot free, money spent
+	g.Settle(ctx, id, MaybeBought, 0) // slot free, money spent
 	id, rejected := g.Reserve(ctx, "C", 100)
 	if rejected != nil {
 		t.Fatalf("slot should be free: %+v", rejected)
 	}
-	g.Settle(ctx, id, Bought)
+	g.Settle(ctx, id, Bought, 1000)
 	if _, rejected = g.Reserve(ctx, "D", 10); rejected == nil || rejected.Rule != "max_open_positions" {
 		t.Fatalf("got %+v", rejected)
 	}
-	g.Sold(ctx, "C", 40)
+	g.Sold(ctx, "C", 1000, 40)
 	if tr := store.trades[id]; tr.ClosedAt == 0 || tr.Proceeds != 40 {
 		t.Fatalf("sale not recorded: %+v", tr)
 	}
 	if _, rejected = g.Reserve(ctx, "D", 100); rejected == nil || rejected.Rule != "daily_spend" {
 		t.Fatalf("200 of 250 spent, got %+v", rejected)
+	}
+}
+
+func TestPartialSales(t *testing.T) {
+	ctx := context.Background()
+	store := &memGuardStore{}
+	g := testGuard(Limits{MaxOpenPositions: 1, MaxDailyLoss: 30}, store)
+	id, _ := g.Reserve(ctx, "A", 100)
+	g.Settle(ctx, id, Bought, 1000)
+
+	// Half of it back for 65. What is left cost 50 (5 USD) and is worth 2 USD,
+	// so 20: 15 lost in total.
+	g.Sold(ctx, "A", 500, 65)
+	if tr := store.trades[id]; tr.ClosedAt != 0 || tr.Proceeds != 65 || tr.Sold != 500 {
+		t.Fatalf("must stay open: %+v", tr)
+	}
+	store.positions = []OpenPosition{{Mint: "A", EntryUsd: 5, EntryTs: ago(time.Minute), LastUsd: 2, LastTs: ago(0)}}
+	value := store.trades[id].value(map[string]OpenPosition{"A": store.positions[0]}, guardNow)
+	if value != 85 {
+		t.Errorf("worth %v, want 65 received + 20 held", value)
+	}
+	if _, rejected := g.Reserve(ctx, "B", 1); rejected == nil || rejected.Rule != "max_open_positions" {
+		t.Errorf("a partial sale must not free the slot: %+v", rejected)
+	}
+	// with no price, only what was received counts
+	if value := store.trades[id].value(nil, guardNow.Add(time.Hour)); value != 65 {
+		t.Errorf("unpriced: worth %v, want 65", value)
+	}
+
+	g.Sold(ctx, "A", 499, 10) // the rest, minus a rounding
+	if tr := store.trades[id]; tr.ClosedAt == 0 || tr.Proceeds != 75 {
+		t.Fatalf("must be closed: %+v", tr)
+	}
+	store.positions = nil
+	if _, rejected := g.Reserve(ctx, "B", 1); rejected != nil {
+		t.Errorf("25 of 30 lost: %+v", rejected)
+	}
+	g.Sold(ctx, "unknown", 1, 1) // must not panic
+}
+
+// Trades written by 0.2.0 have no token amount: any sale closes them.
+func TestTradesFromOlderVersionsClose(t *testing.T) {
+	store := &memGuardStore{trades: map[string]Trade{"x": {Mint: "A", BoughtAt: ago(time.Hour), Cost: 100}}}
+	testGuard(Limits{}, store).Sold(context.Background(), "A", 500, 90)
+	if tr := store.trades["x"]; tr.ClosedAt == 0 || tr.Proceeds != 90 {
+		t.Fatalf("got %+v", tr)
+	}
+}
+
+func TestADecisionToSellRunsOnce(t *testing.T) {
+	cfg := fakeUltra(t, solana.NewWallet())
+	mem := &memBus{out: map[string][]string{}}
+	bus := &Bus{streams: mem, fillsCh: "fills", errorsCh: "errors"}
+	store := &memGuardStore{}
+	guard := NewGuard(Limits{}, true, store)
+	sell := func(id string) int {
+		executeUltraTrade(nil, nil, cfg, NewUltraClient(cfg), bus, guard, Signal{Action: "SELL", Mint: testMint, Amount: "500", ID: id, Reason: "take_profit"})
+		return len(mem.out["fills"])
+	}
+	if n := sell("M:1:1000"); n != 1 || !strings.Contains(mem.out["fills"][0], `"reason":"take_profit"`) {
+		t.Fatalf("got %v", mem.out)
+	}
+	if n := sell("M:1:1000"); n != 1 {
+		t.Error("the same decision was sold twice")
+	}
+	if n := sell("M:1:500"); n != 2 {
+		t.Error("the next decision was blocked")
+	}
+	// no id (sent by hand, or by 0.2.0), or no Redis to check it: sell
+	sell("")
+	if n := sell(""); n != 4 {
+		t.Errorf("signals without an id must always run, got %d", n)
+	}
+	store.failRead = true
+	if n := sell("M:1:250"); n != 5 {
+		t.Errorf("not being able to check must not stop a sale, got %d", n)
 	}
 }
 
@@ -269,7 +363,7 @@ func TestLoadLimits(t *testing.T) {
 // How each way a trade can end is reflected in the limits, going through the
 // real trade code with a throwaway wallet.
 func TestTradeOutcomesInTheLedger(t *testing.T) {
-	type ultra struct{ impact, execute string } // execute: body, "" = HTTP 500
+	type ultra struct{ impact, execute string } // execute: body, or the HTTP status of an error
 	ok := `{"status":"Success","signature":"` + solana.Signature{7}.String() + `","slot":"100","inputAmountResult":"10000000","outputAmountResult":"999"}`
 	cases := []struct {
 		name       string
@@ -286,7 +380,12 @@ func TestTradeOutcomesInTheLedger(t *testing.T) {
 		{name: "BUY over the impact limit", action: "BUY", ultra: ultra{"0.3", ok}, chain: stConfirmed, wantStage: "price_impact"},
 		{name: "BUY rejected by Ultra", action: "BUY", ultra: ultra{"0.01", `{"status":"Failed","signature":"x","error":"slippage"}`}, wantStage: "execute"},
 		{name: "BUY failed on-chain", action: "BUY", ultra: ultra{"0.01", ok}, chain: stFailed, wantStage: "confirm"},
-		{name: "BUY sent, answer lost", action: "BUY", ultra: ultra{"0.01", ""}, wantStage: "execute", wantTrades: 1},
+		{name: "BUY sent, answer lost", action: "BUY", ultra: ultra{"0.01", "502"}, wantStage: "execute", wantTrades: 1},
+		{name: "BUY sent, answer lost, it went through", action: "BUY", ultra: ultra{"0.01", "502"}, chain: stConfirmed, wantFill: true, wantTrades: 1, wantOpen: 1},
+		{name: "BUY sent, answer lost, it never landed", action: "BUY", ultra: ultra{"0.01", "502"}, chain: "null", wantStage: "execute"},
+		{name: "BUY sent, answer lost, it failed", action: "BUY", ultra: ultra{"0.01", "502"}, chain: stFailed, wantStage: "execute"},
+		{name: "SELL sent, answer lost, it went through", action: "SELL", ultra: ultra{"0.01", "502"}, chain: stConfirmed, wantFill: true},
+		{name: "BUY refused by Ultra", action: "BUY", ultra: ultra{"0.01", "400"}, chain: stConfirmed, wantStage: "execute", wantTrades: 1},
 		{name: "BUY while paused", action: "BUY", paused: true, ultra: ultra{"0.01", ok}, wantStage: "guard"},
 		{name: "SELL while paused", action: "SELL", paused: true, ultra: ultra{"0.01", ok}, chain: stConfirmed, wantFill: true},
 		{name: "SELL of a collapsed token", action: "SELL", ultra: ultra{"0.95", ok}, chain: stConfirmed, wantFill: true},
@@ -299,8 +398,8 @@ func TestTradeOutcomesInTheLedger(t *testing.T) {
 			orders := 0
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if strings.HasSuffix(r.URL.Path, "/execute") {
-					if c.ultra.execute == "" {
-						http.Error(w, "boom", http.StatusBadGateway)
+					if code, err := strconv.Atoi(c.ultra.execute); err == nil {
+						http.Error(w, "boom", code)
 						return
 					}
 					fmt.Fprint(w, c.ultra.execute)

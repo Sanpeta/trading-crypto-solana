@@ -143,6 +143,28 @@ func TestPositionsPairEachBuyWithItsSell(t *testing.T) {
 	}
 }
 
+func TestPositionsSoldInParts(t *testing.T) {
+	s, ctx, t0 := testStore(t), context.Background(), time.Now().Add(-time.Hour)
+	for i, f := range []string{
+		`{"action":"BUY","mint":"A","inUsdValue":10,"outAmount":"1000","signature":"b1"}`,
+		`{"action":"SELL","mint":"A","inAmount":"500","outUsdValue":6.5,"reason":"take_profit"}`,
+		`{"action":"SELL","mint":"A","inAmount":"250","outUsdValue":4.5,"reason":"take_profit"}`,
+		`{"action":"SELL","mint":"A","inAmount":"249","outUsdValue":2,"reason":"trailing_stop","signature":"last"}`, // one lost to rounding
+		`{"action":"BUY","mint":"A","inUsdValue":10,"outAmount":"2000"}`,                                            // bought again
+		`{"action":"SELL","mint":"A","inAmount":"500","outUsdValue":3,"reason":"take_profit"}`,
+		`{"action":"BUY","mint":"B","inUsdValue":10,"outAmount":"1000"}`,
+	} {
+		if err := s.SaveFill(ctx, streamID(t0.Add(time.Duration(i)*time.Minute), 0), f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := one[string](t, s, `SELECT string_agg(concat_ws(' ', mint, sells, sold_pct, coalesce(pnl_usd::text, 'open'), exit_usd,
+		reason, extract(epoch FROM closed_at - opened_at)::int, sell_signature), ' | ' ORDER BY opened_at) FROM positions`)
+	if want := "A 3 1 3 13 trailing_stop 180 last | A 1 0.25 open 3 take_profit | B 0 0 open"; got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+}
+
 type fakePrices struct {
 	prices map[string]float64
 	err    error
