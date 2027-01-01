@@ -18,7 +18,7 @@ import (
 
 type FillEvent struct {
 	Action      string  `json:"action"` // BUY / SELL
-	Mint        string  `json:"mint"`   // token mint (da posição)
+	Mint        string  `json:"mint"`   // token mint
 	InAmount    string  `json:"inAmount"`
 	OutAmount   string  `json:"outAmount"`
 	InUsdValue  float64 `json:"inUsdValue"`
@@ -26,32 +26,6 @@ type FillEvent struct {
 	Signature   string  `json:"signature"`
 	Ts          int64   `json:"ts"`
 	DryRun      bool    `json:"dryRun,omitempty"`
-}
-
-type Position struct {
-	Mint       string
-	Amount     string  // token base units (string)
-	EntryUsd   float64 // custo em USD (aprox) na entrada
-	EntryTs    int64
-	PeakPnlPct float64
-	DryRun     bool
-	// SellPendingSince is when the last SELL signal was sent (0 = none). A new
-	// SELL is only sent after SELL_RETRY_SECONDS without a SELL fill (#23).
-	SellPendingSince int64
-}
-
-// shouldSendSell reports whether a SELL may be sent now for this position.
-func shouldSendSell(p *Position, now int64, retrySeconds int) bool {
-	return p.SellPendingSince == 0 || now-p.SellPendingSince >= int64(retrySeconds)
-}
-
-func (p *Position) tag() string { return dryTag(p.DryRun) }
-
-func dryTag(dry bool) string {
-	if dry {
-		return "[DRY] "
-	}
-	return ""
 }
 
 type UltraQuoteResp struct {
@@ -68,6 +42,8 @@ type Signal struct {
 	Action string `json:"action"`           // SELL
 	Mint   string `json:"mint"`             // token mint
 	Amount string `json:"amount,omitempty"` // token base units
+	Reason string `json:"reason,omitempty"` // see Exit
+	ID     string `json:"id,omitempty"`     // see sellID
 }
 
 func getEnv(key, def string) string {
@@ -104,175 +80,271 @@ func getEnvInt(key string, def int) int {
 
 func redisKeyPos(mint string) string { return "pos:" + mint }
 
+func loadRules() (ExitRules, error) {
+	ladder, err := parseLadder(getEnv("TAKE_PROFIT_LADDER", ""))
+	if err != nil {
+		return ExitRules{}, fmt.Errorf("TAKE_PROFIT_LADDER: %w", err)
+	}
+	return ExitRules{
+		TakeProfit:    math.Abs(getEnvFloat("TAKE_PROFIT_PCT", 0.20)),
+		StopLoss:      math.Abs(getEnvFloat("STOP_LOSS_PCT", 0.10)),
+		TrailActivate: math.Abs(getEnvFloat("TRAIL_ACTIVATE_PCT", 0.10)),
+		TrailDrop:     math.Abs(getEnvFloat("TRAIL_DROP_PCT", 0.06)),
+		Breakeven:     math.Abs(getEnvFloat("BREAKEVEN_AFTER_PCT", 0)),
+		Ladder:        ladder,
+		MaxHold:       time.Duration(getEnvInt("MAX_HOLD_SECONDS", 600)) * time.Second,
+	}, nil
+}
+
+// Manager follows every open position. The mutex guards the map and the
+// positions in it; it is never held during a quote, which can take seconds.
+type Manager struct {
+	mu        sync.Mutex
+	positions map[string]*Position
+
+	rules     ExitRules
+	sellRetry int // seconds
+	signalCh  string
+	rdb       *redis.Client
+	streams   *Streams
+	quote     func(p Position) (float64, error) // USD value of what is left
+	now       func() time.Time
+}
+
 func main() {
 	ctx := context.Background()
 
 	redisAddr := getEnv("REDIS_ADDR", "redis://redis:6379")
-	redisPass := getEnv("REDIS_PASSWORD", "")
-	redisDB := getEnvInt("REDIS_DB", 0)
+	rdb, err := newRedis(redisAddr, getEnv("REDIS_PASSWORD", ""), getEnvInt("REDIS_DB", 0))
+	if err != nil {
+		log.Fatalf("redis: %v", err)
+	}
+	log.Println("✅ position-manager connected to Redis")
 
-	fillsCh := getEnv("TRADE_FILLS_CHANNEL", "trade_fills")
-	signalCh := getEnv("TRADE_SIGNAL_CHANNEL", "trade_signal")
+	rules, err := loadRules()
+	if err != nil {
+		log.Fatalf("❌ %v", err)
+	}
+	log.Printf("📐 exits: %s", rules)
 
 	jupBase := strings.TrimRight(getEnv("JUP_BASE", "https://api.jup.ag"), "/")
 	jupKey := getEnv("JUP_API_KEY", "")
 	taker := getEnv("TAKER_PUBKEY", "")
-	outputMint := getEnv("OUTPUT_MINT", "So11111111111111111111111111111111111111112") // vender para SOL
+	outputMint := getEnv("OUTPUT_MINT", "So11111111111111111111111111111111111111112")
 
-	tp := getEnvFloat("TAKE_PROFIT_PCT", 0.20)    // +20%
-	sl := getEnvFloat("STOP_LOSS_PCT", 0.10)      // -10%
-	maxHold := getEnvInt("MAX_HOLD_SECONDS", 600) // 10 min
-
-	trailOn := getEnvFloat("TRAIL_ACTIVATE_PCT", 0.10)
-	trailDrop := getEnvFloat("TRAIL_DROP_PCT", 0.06)
-	interval := getEnvInt("CHECK_INTERVAL_SECONDS", 2)
-	sellRetry := getEnvInt("SELL_RETRY_SECONDS", 30)
-
-	rdb, err := newRedis(redisAddr, redisPass, redisDB)
-	if err != nil {
-		log.Fatalf("redis: %v", err)
+	m := &Manager{
+		positions: map[string]*Position{},
+		rules:     rules,
+		sellRetry: getEnvInt("SELL_RETRY_SECONDS", 30),
+		signalCh:  getEnv("TRADE_SIGNAL_CHANNEL", "trade_signal"),
+		rdb:       rdb,
+		streams:   NewStreams(rdb),
+		now:       time.Now,
+		quote: func(p Position) (float64, error) {
+			quoteTaker := taker
+			if p.DryRun {
+				quoteTaker = "" // the tokens are not in the wallet
+			}
+			return quoteOutUsd(jupBase, jupKey, quoteTaker, p.Mint, outputMint, p.Amount)
+		},
 	}
-	log.Printf("✅ position-manager conectado ao Redis (%s)", redisAddr)
+	m.load(ctx)
 
-	positions := make(map[string]*Position)
-	var mu sync.Mutex
-
-	loadPositions(ctx, rdb, positions, &mu)
-
-	streams := NewStreams(rdb)
-
-	// Escuta fills do executor: cria posição no BUY, remove no SELL.
-	// Consumer group: um fill recebido durante um restart não se perde.
 	go func() {
-		err := streams.Consume(ctx, fillsCh, "position-manager", func(m StreamMsg) {
-			var fill FillEvent
-			if err := json.Unmarshal([]byte(m.Payload), &fill); err != nil {
-				return
-			}
-			act := strings.ToUpper(strings.TrimSpace(fill.Action))
-			mint := strings.TrimSpace(fill.Mint)
-			if mint == "" {
-				return
-			}
-
-			if act == "BUY" {
-				// amount do token comprado normalmente vem em OutAmount
-				amt := strings.TrimSpace(fill.OutAmount)
-				if amt == "" {
-					return
-				}
-				entryUsd := fill.InUsdValue
-				if entryUsd <= 0 {
-					// sem USD não dá pra calcular pnl; ignora
-					return
-				}
-
-				pos := &Position{
-					Mint:     mint,
-					Amount:   amt,
-					EntryUsd: entryUsd,
-					EntryTs:  time.Now().Unix(),
-					DryRun:   fill.DryRun,
-				}
-
-				mu.Lock()
-				positions[mint] = pos
-				mu.Unlock()
-
-				persistPosition(ctx, rdb, pos)
-				log.Printf("📌 %sNOVA POSIÇÃO: %s amount=%s entryUsd=%.4f sig=%s", pos.tag(), mint, amt, entryUsd, shortSig(fill.Signature))
-				return
-			}
-
-			if act == "SELL" {
-				// encerra se existir
-				mu.Lock()
-				_, ok := positions[mint]
-				mu.Unlock()
-				if ok {
-					removePosition(ctx, rdb, &mu, positions, mint)
-					log.Printf("🏁 %sPOSIÇÃO ENCERRADA: %s (sig=%s)", dryTag(fill.DryRun), mint, shortSig(fill.Signature))
-				}
-				return
-			}
+		err := m.streams.Consume(ctx, getEnv("TRADE_FILLS_CHANNEL", "trade_fills"), "position-manager", func(msg StreamMsg) {
+			m.onFill(ctx, msg)
 		})
-		log.Fatalf("❌ consumer de fills parou: %v", err)
+		log.Fatalf("❌ fills consumer stopped: %v", err)
+	}()
+	go func() {
+		err := m.streams.Consume(ctx, getEnv("TRADE_ERRORS_CHANNEL", "trade_errors"), "position-manager", m.onError)
+		log.Fatalf("❌ errors consumer stopped: %v", err)
 	}()
 
-	ticker := time.NewTicker(time.Duration(interval) * time.Second)
+	ticker := time.NewTicker(time.Duration(getEnvInt("CHECK_INTERVAL_SECONDS", 2)) * time.Second)
 	defer ticker.Stop()
-
 	for range ticker.C {
-		mu.Lock()
-		var mints []string
-		for mint := range positions {
-			mints = append(mints, mint)
-		}
-		mu.Unlock()
-
-		for _, mint := range mints {
-			mu.Lock()
-			pos := positions[mint]
-			mu.Unlock()
-			if pos == nil {
-				continue
-			}
-
-			// sends at most one SELL per SELL_RETRY_SECONDS while waiting for the fill
-			requestSell := func(reason string) {
-				now := time.Now().Unix()
-				if !shouldSendSell(pos, now, sellRetry) {
-					return
-				}
-				retry := ""
-				if pos.SellPendingSince != 0 {
-					retry = fmt.Sprintf(" (retry, no SELL fill after %ds)", now-pos.SellPendingSince)
-				}
-				log.Printf("%s%s -> SELL %s%s", pos.tag(), reason, pos.Mint, retry)
-				pos.SellPendingSince = now
-				_ = rdb.HSet(ctx, redisKeyPos(pos.Mint), "sellPendingSince", now).Err()
-				trySell(ctx, streams, signalCh, pos)
-			}
-
-			age := int(time.Now().Unix() - pos.EntryTs)
-			if maxHold > 0 && age >= maxHold {
-				// não remove imediatamente; espera o fill de SELL confirmar
-				requestSell(fmt.Sprintf("⏳ MAX HOLD (%ds)", age))
-				continue
-			}
-
-			// a dry-run position is not in the wallet: quote without a taker
-			quoteTaker := taker
-			if pos.DryRun {
-				quoteTaker = ""
-			}
-			outUsd, err := quoteOutUsd(jupBase, jupKey, quoteTaker, pos.Mint, outputMint, pos.Amount)
-			if err != nil {
-				continue
-			}
-
-			pnlPct := (outUsd - pos.EntryUsd) / pos.EntryUsd
-			recordMark(ctx, rdb, pos, outUsd, pnlPct)
-
-			if pnlPct > pos.PeakPnlPct {
-				pos.PeakPnlPct = pnlPct
-				updatePeak(ctx, rdb, pos)
-			}
-
-			if pnlPct <= -math.Abs(sl) {
-				requestSell(fmt.Sprintf("🛑 STOP LOSS pnl=%.2f%%", pnlPct*100))
-				continue
-			}
-			if pnlPct >= math.Abs(tp) {
-				requestSell(fmt.Sprintf("✅ TAKE PROFIT pnl=%.2f%%", pnlPct*100))
-				continue
-			}
-			if pos.PeakPnlPct >= math.Abs(trailOn) && (pos.PeakPnlPct-pnlPct) >= math.Abs(trailDrop) {
-				requestSell(fmt.Sprintf("📉 TRAILING STOP peak=%.2f%% now=%.2f%%", pos.PeakPnlPct*100, pnlPct*100))
-				continue
-			}
+		for _, mint := range m.mints() {
+			m.check(ctx, mint)
 		}
 	}
+}
+
+// onFill opens a position on a BUY and reduces or closes it on a SELL.
+func (m *Manager) onFill(ctx context.Context, msg StreamMsg) {
+	var fill FillEvent
+	if err := json.Unmarshal([]byte(msg.Payload), &fill); err != nil {
+		return
+	}
+	mint := strings.TrimSpace(fill.Mint)
+	if mint == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pos := m.positions[mint]
+	if pos != nil && pos.seen(msg.ID) {
+		return
+	}
+
+	switch strings.ToUpper(strings.TrimSpace(fill.Action)) {
+	case "BUY":
+		amount := strings.TrimSpace(fill.OutAmount)
+		if parseAmount(amount).Sign() == 0 || fill.InUsdValue <= 0 {
+			log.Printf("⚠️ %s: BUY fill without amount or cost, this position can't be managed (out=%q usd=%v)", mint, amount, fill.InUsdValue)
+			return
+		}
+		pos = &Position{
+			Mint: mint, InitialAmount: amount, Amount: amount, EntryUsd: fill.InUsdValue,
+			EntryTs: m.now().Unix(), DryRun: fill.DryRun, LastFillID: msg.ID,
+		}
+		m.positions[mint] = pos
+		m.save(ctx, pos)
+		log.Printf("📌 %sNEW POSITION %s amount=%s entryUsd=%.4f sig=%s", pos.tag(), mint, amount, pos.EntryUsd, shortSig(fill.Signature))
+
+	case "SELL":
+		if pos == nil {
+			return
+		}
+		if !pos.sell(fill, msg.ID) {
+			m.save(ctx, pos)
+			log.Printf("✂️ %sPARTIAL SALE %s for $%.4f, %.0f%% sold so far (sig=%s)", pos.tag(), mint, fill.OutUsdValue, pos.soldShare()*100, shortSig(fill.Signature))
+			return
+		}
+		delete(m.positions, mint)
+		_ = m.rdb.SRem(ctx, "positions", mint).Err()
+		_ = m.rdb.Del(ctx, redisKeyPos(mint)).Err()
+		log.Printf("🏁 %sPOSITION CLOSED %s (sig=%s)", dryTag(fill.DryRun), mint, shortSig(fill.Signature))
+	}
+}
+
+// onError lets a SELL that is known to have failed be sent again soon, instead
+// of after SELL_RETRY_SECONDS: a stop loss can't wait. The pause doubles with
+// every failure in a row, for tokens that nobody can sell.
+func (m *Manager) onError(msg StreamMsg) {
+	var e struct{ Action, Mint, Status string }
+	if json.Unmarshal([]byte(msg.Payload), &e) != nil || !strings.EqualFold(e.Action, "SELL") {
+		return
+	}
+	if e.Status == "unknown" {
+		return // it may have gone through, so give the fill time to arrive
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pos := m.positions[strings.TrimSpace(e.Mint)]
+	if pos == nil || pos.SellPendingSince == 0 {
+		return
+	}
+	wait := min(2<<min(pos.sellErrors, 10), m.sellRetry)
+	pos.sellErrors++
+	pos.SellPendingSince = m.now().Unix() - int64(m.sellRetry-wait)
+}
+
+func (m *Manager) mints() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.positions))
+	for mint := range m.positions {
+		out = append(out, mint)
+	}
+	return out
+}
+
+// check prices one position and sells it if a rule says so.
+func (m *Manager) check(ctx context.Context, mint string) {
+	m.mu.Lock()
+	pos := m.positions[mint]
+	if pos == nil {
+		m.mu.Unlock()
+		return
+	}
+	if exit := m.rules.Expired(pos, m.now()); exit != nil {
+		m.requestSell(ctx, pos, exit)
+		m.mu.Unlock()
+		return
+	}
+	asked := *pos
+	m.mu.Unlock()
+
+	usd, err := m.quote(asked)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.positions[mint] != pos || pos.Amount != asked.Amount {
+		return // sold while we were asking: this price is for another amount
+	}
+	if err != nil {
+		// Without a price there is no stop loss, so this must not be silent.
+		if pos.quoteErrors++; pos.quoteErrors == 1 || pos.quoteErrors%30 == 0 {
+			log.Printf("⚠️ %s%s can't be priced (%d in a row): %v", pos.tag(), mint, pos.quoteErrors, err)
+		}
+		return
+	}
+	pos.quoteErrors = 0
+	pnl := usd/pos.EntryUsd - 1
+	pos.LastUsd = usd
+	pos.PeakPnlPct = max(pos.PeakPnlPct, pnl)
+	_ = m.rdb.HSet(ctx, redisKeyPos(mint), map[string]any{
+		"lastUsd":    strconv.FormatFloat(usd, 'f', 10, 64),
+		"lastPnlPct": strconv.FormatFloat(pnl, 'f', 10, 64),
+		"lastTs":     m.now().Unix(),
+		"peakPnlPct": strconv.FormatFloat(pos.PeakPnlPct, 'f', 10, 64),
+	}).Err()
+
+	if exit := m.rules.Decide(pos, pnl); exit != nil {
+		m.requestSell(ctx, pos, exit)
+	}
+}
+
+// requestSell sends at most one SELL per SELL_RETRY_SECONDS. The position only
+// changes when the fill comes back.
+func (m *Manager) requestSell(ctx context.Context, pos *Position, exit *Exit) {
+	now := m.now().Unix()
+	if !shouldSendSell(pos, now, m.sellRetry) {
+		return
+	}
+	retry := ""
+	if pos.SellPendingSince != 0 {
+		retry = " (retry)"
+	}
+	log.Printf("🔔 %s%s: %s -> SELL %s of %s%s", pos.tag(), exit.Reason, exit.Detail, exit.Amount, pos.Mint, retry)
+	pos.SellPendingSince = now
+	_ = m.rdb.HSet(ctx, redisKeyPos(pos.Mint), "sellPendingSince", now).Err()
+
+	signal, _ := json.Marshal(Signal{Action: "SELL", Mint: pos.Mint, Amount: exit.Amount.String(), Reason: exit.Reason, ID: pos.sellID()})
+	if err := m.streams.Publish(ctx, m.signalCh, string(signal)); err != nil {
+		log.Printf("⚠️ SELL not published: %v", err)
+	}
+}
+
+func (m *Manager) save(ctx context.Context, p *Position) {
+	_, err := m.rdb.TxPipelined(ctx, func(tx redis.Pipeliner) error {
+		tx.SAdd(ctx, "positions", p.Mint)
+		tx.HSet(ctx, redisKeyPos(p.Mint), p.fields())
+		return nil
+	})
+	if err != nil {
+		log.Printf("⚠️ %s not saved: %v", p.Mint, err)
+	}
+}
+
+func (m *Manager) load(ctx context.Context) {
+	mints, err := m.rdb.SMembers(ctx, "positions").Result()
+	if err != nil {
+		log.Fatalf("❌ open positions can't be read: %v", err)
+	}
+	for _, mint := range mints {
+		h, err := m.rdb.HGetAll(ctx, redisKeyPos(mint)).Result()
+		if err != nil {
+			log.Fatalf("❌ position %s can't be read: %v", mint, err)
+		}
+		if p := positionFromHash(mint, h); p != nil {
+			m.positions[mint] = p
+		} else {
+			log.Printf("⚠️ %s is listed as open but has no usable data", mint)
+		}
+	}
+	log.Printf("♻️ positions loaded: %d", len(m.positions))
 }
 
 func newRedis(redisAddr, pass string, db int) (*redis.Client, error) {
@@ -292,7 +364,7 @@ func newRedis(redisAddr, pass string, db int) (*redis.Client, error) {
 	return rdb, nil
 }
 
-// Ultra /order retorna outUsdValue (aprox) :contentReference[oaicite:1]{index=1}
+// quoteOutUsd asks Jupiter Ultra what selling `amount` would return, in USD.
 func quoteOutUsd(jupBase, apiKey, taker, inMint, outMint, amount string) (float64, error) {
 	u := fmt.Sprintf("%s/ultra/v1/order?inputMint=%s&outputMint=%s&amount=%s", jupBase, inMint, outMint, amount)
 	if taker != "" {
@@ -323,75 +395,6 @@ func quoteOutUsd(jupBase, apiKey, taker, inMint, outMint, amount string) (float6
 func urlQueryEscape(s string) string {
 	r := strings.NewReplacer(":", "%3A", "/", "%2F", "?", "%3F", "&", "%26", "=", "%3D", "+", "%2B", "#", "%23")
 	return r.Replace(s)
-}
-
-func trySell(ctx context.Context, streams *Streams, ch string, pos *Position) {
-	s := Signal{Action: "SELL", Mint: pos.Mint, Amount: pos.Amount}
-	b, _ := json.Marshal(s)
-	if err := streams.Publish(ctx, ch, string(b)); err != nil {
-		log.Printf("⚠️ falha ao publicar SELL: %v", err)
-	}
-}
-
-func persistPosition(ctx context.Context, rdb *redis.Client, p *Position) {
-	_ = rdb.SAdd(ctx, "positions", p.Mint).Err()
-	key := redisKeyPos(p.Mint)
-	_ = rdb.HSet(ctx, key, map[string]any{
-		"amount":     p.Amount,
-		"entryUsd":   fmt.Sprintf("%.10f", p.EntryUsd),
-		"entryTs":    p.EntryTs,
-		"peakPnlPct": fmt.Sprintf("%.10f", p.PeakPnlPct),
-		"dryRun":     strconv.FormatBool(p.DryRun),
-	}).Err()
-}
-
-// recordMark stores the latest mark-to-market so dashboards can show live PnL.
-func recordMark(ctx context.Context, rdb *redis.Client, p *Position, outUsd, pnlPct float64) {
-	_ = rdb.HSet(ctx, redisKeyPos(p.Mint), map[string]any{
-		"lastUsd":    fmt.Sprintf("%.10f", outUsd),
-		"lastPnlPct": fmt.Sprintf("%.10f", pnlPct),
-		"lastTs":     time.Now().Unix(),
-	}).Err()
-}
-
-func updatePeak(ctx context.Context, rdb *redis.Client, p *Position) {
-	key := redisKeyPos(p.Mint)
-	_ = rdb.HSet(ctx, key, "peakPnlPct", fmt.Sprintf("%.10f", p.PeakPnlPct)).Err()
-}
-
-func removePosition(ctx context.Context, rdb *redis.Client, mu *sync.Mutex, positions map[string]*Position, mint string) {
-	mu.Lock()
-	delete(positions, mint)
-	mu.Unlock()
-	_ = rdb.SRem(ctx, "positions", mint).Err()
-	_ = rdb.Del(ctx, redisKeyPos(mint)).Err()
-}
-
-func loadPositions(ctx context.Context, rdb *redis.Client, positions map[string]*Position, mu *sync.Mutex) {
-	mints, err := rdb.SMembers(ctx, "positions").Result()
-	if err != nil || len(mints) == 0 {
-		return
-	}
-	for _, mint := range mints {
-		h, err := rdb.HGetAll(ctx, redisKeyPos(mint)).Result()
-		if err != nil || len(h) == 0 {
-			continue
-		}
-		entryUsd, _ := strconv.ParseFloat(h["entryUsd"], 64)
-		entryTs, _ := strconv.ParseInt(h["entryTs"], 10, 64)
-		peak, _ := strconv.ParseFloat(h["peakPnlPct"], 64)
-		amt := h["amount"]
-		if amt == "" || entryUsd <= 0 {
-			continue
-		}
-		dry, _ := strconv.ParseBool(h["dryRun"])
-		sellPending, _ := strconv.ParseInt(h["sellPendingSince"], 10, 64)
-		p := &Position{Mint: mint, Amount: amt, EntryUsd: entryUsd, EntryTs: entryTs, PeakPnlPct: peak, DryRun: dry, SellPendingSince: sellPending}
-		mu.Lock()
-		positions[mint] = p
-		mu.Unlock()
-	}
-	log.Printf("♻️ posições carregadas: %d", len(positions))
 }
 
 func shortSig(sig string) string {

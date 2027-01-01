@@ -169,7 +169,7 @@ func settleFill(ctx context.Context, chain chainRPC, owner solana.PublicKey, cfg
 		}
 		delta, err := fetchTokenDelta(ctx, chain, sig, owner, mint, cfg.ConfirmPoll)
 		if err != nil {
-			log.Printf("⚠️ confirmado, mas sem o saldo real (usando o valor da Ultra): %s", scrubSecrets(err.Error()))
+			log.Printf("⚠️ confirmed, but the real amount is unknown (using Ultra's): %s", scrubSecrets(err.Error()))
 			return &fill, nil
 		}
 		// BUY receives tokens (delta > 0), SELL spends them (delta < 0).
@@ -179,7 +179,7 @@ func settleFill(ctx context.Context, chain chainRPC, owner solana.PublicKey, cfg
 		case fill.Action == "SELL" && delta.Sign() < 0:
 			fill.InAmount = new(big.Int).Neg(delta).String()
 		default:
-			log.Printf("⚠️ variação de saldo inesperada (%s em %s); usando o valor da Ultra", delta, fill.Action)
+			log.Printf("⚠️ unexpected balance change (%s in a %s), using Ultra's amount", delta, fill.Action)
 		}
 		return &fill, nil
 

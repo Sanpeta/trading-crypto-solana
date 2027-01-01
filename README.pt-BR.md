@@ -152,8 +152,16 @@ consultar os dados direto: `make psql`.
 |---|---|---|---|
 | ⏳ Tempo máximo | `MAX_HOLD_SECONDS` | `600` | idade da posição ≥ limite |
 | 🛑 Stop loss | `STOP_LOSS_PCT` | `0.10` | PnL ≤ −10% |
-| ✅ Take profit | `TAKE_PROFIT_PCT` | `0.20` | PnL ≥ +20% |
+| ⚖️ Stop no zero a zero | `BREAKEVEN_AFTER_PCT` | desligado | o pico chegou nesse nível **e** o PnL voltou a zero; a partir daí substitui o stop loss |
+| ✅ Take profit | `TAKE_PROFIT_PCT` | `0.20` | PnL ≥ +20%, vende tudo |
+| 🪜 Take profit em degraus | `TAKE_PROFIT_LADDER` | desligado | vende em partes; substitui o take profit |
 | 📉 Trailing stop | `TRAIL_ACTIVATE_PCT` / `TRAIL_DROP_PCT` | `0.10` / `0.06` | pico ≥ +10% **e** queda ≥ 6 p.p. do pico |
+
+Com `TAKE_PROFIT_LADDER=0.30:0.50,0.80:0.25`, metade é vendida em +30% e mais um quarto em +80%. O último quarto fica até
+outra regra vender. As partes são do total comprado.
+
+Uma venda que falha é reenviada depois de 2, 4, 8… segundos, até `SELL_RETRY_SECONDS`. Cada decisão de venda tem um id,
+e o executor nunca executa a mesma duas vezes.
 
 ## 🚀 Como rodar
 
@@ -242,9 +250,10 @@ não entram na conta. Rode um único executor por carteira.
   dezembro de 2026. Raydium CPMM/LaunchLab, Meteora e tokens ainda na curva da Pump.fun não estão cobertos.
 - A liquidez é checada na aprovação, não depois. A maioria dos tokens graduados perde quase toda ela em poucas horas
   (35 de 44 amostrados), então as posições ficam expostas a um esvaziamento repentino.
-- Se o executor for morto entre o `/execute` e a confirmação on-chain, ou se o `/execute` nunca responder, o fill
-  daquele trade não é registrado e os tokens ficam sem stop loss. O valor ainda conta no gasto diário.
-- A cobertura de testes é parcial: faltam o score de risco (#27) e as regras de saída (#28).
+- Se o executor for morto entre o `/execute` e a confirmação on-chain, o fill daquele trade não é registrado e os tokens
+  ficam sem stop loss. O mesmo acontece se o `/execute` nunca responder num trade *gasless* (a Jupiter paga a taxa, então
+  não se sabe qual assinatura procurar). O valor ainda conta no gasto diário.
+- A cobertura de testes é parcial: falta o score de risco como um todo (#27).
 
 ## 🗺 Roadmap
 

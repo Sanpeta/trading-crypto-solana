@@ -28,12 +28,14 @@ var ctx = context.Background()
 type Signal struct {
 	Action string `json:"action"`           // BUY / SELL
 	Mint   string `json:"mint"`             // token mint
-	Amount string `json:"amount,omitempty"` // obrigatório em SELL (token base units)
+	Amount string `json:"amount,omitempty"` // token base units, required for a SELL
+	Reason string `json:"reason,omitempty"` // why, copied to the fill
+	ID     string `json:"id,omitempty"`     // the same for every retry of one decision to sell
 }
 
 type FillEvent struct {
 	Action      string  `json:"action"` // BUY / SELL
-	Mint        string  `json:"mint"`   // token mint (posição)
+	Mint        string  `json:"mint"`   // token mint
 	InAmount    string  `json:"inAmount"`
 	OutAmount   string  `json:"outAmount"`
 	InUsdValue  float64 `json:"inUsdValue"`
@@ -41,6 +43,7 @@ type FillEvent struct {
 	Signature   string  `json:"signature"`
 	Ts          int64   `json:"ts"`
 	DryRun      bool    `json:"dryRun,omitempty"`
+	Reason      string  `json:"reason,omitempty"` // from the signal
 	// Unconfirmed: Ultra reported success but the chain could not be checked
 	// before CONFIRM_TIMEOUT_SECONDS.
 	Unconfirmed bool `json:"unconfirmed,omitempty"`
@@ -80,21 +83,21 @@ func (b *Bus) publish(ch string, v any) error {
 
 func (b *Bus) Fill(f FillEvent) {
 	if err := b.publish(b.fillsCh, f); err != nil {
-		log.Printf("⚠️ falha ao publicar fill: %v", err)
+		log.Printf("⚠️ fill not published: %v", err)
 		return
 	}
-	log.Printf("📣 fill publicado em '%s': action=%s mint=%s in=%s out=%s", b.fillsCh, f.Action, f.Mint, f.InAmount, f.OutAmount)
+	log.Printf("📣 fill published to '%s': action=%s mint=%s in=%s out=%s", b.fillsCh, f.Action, f.Mint, f.InAmount, f.OutAmount)
 }
 
 func (b *Bus) Error(e ErrorEvent) {
 	e.Ts = time.Now().Unix()
 	if err := b.publish(b.errorsCh, e); err != nil {
-		log.Printf("⚠️ falha ao publicar erro: %v", err)
+		log.Printf("⚠️ error not published: %v", err)
 	}
 }
 
 func main() {
-	// carrega .env só se existir (evita warning no docker)
+	// .env is optional
 	if _, err := os.Stat(".env"); err == nil {
 		_ = godotenv.Load()
 	}
@@ -103,7 +106,7 @@ func main() {
 	privateKeyStr := strings.TrimSpace(os.Getenv("SOLANA_PRIVATE_KEY"))
 	rpcURL := strings.TrimSpace(os.Getenv("SOLANA_RPC_URL"))
 	if !dryRun && (privateKeyStr == "" || rpcURL == "") {
-		log.Fatal("❌ Configure SOLANA_PRIVATE_KEY e SOLANA_RPC_URL no .env (ou use DRY_RUN=true)")
+		log.Fatal("❌ Set SOLANA_PRIVATE_KEY and SOLANA_RPC_URL in .env (or use DRY_RUN=true)")
 	}
 	if dryRun {
 		log.Println("🧪 ==============================================================")
@@ -112,7 +115,7 @@ func main() {
 		log.Println("🧪 ==============================================================")
 	}
 
-	// canal de sinais
+	// signals
 	signalCh := strings.TrimSpace(os.Getenv("TRADE_SIGNAL_CHANNEL"))
 	if signalCh == "" {
 		signalCh = strings.TrimSpace(os.Getenv("REDIS_CHANNEL"))
@@ -121,13 +124,13 @@ func main() {
 		signalCh = "trade_signal"
 	}
 
-	// canal de fills
+	// fills
 	fillsCh := strings.TrimSpace(os.Getenv("TRADE_FILLS_CHANNEL"))
 	if fillsCh == "" {
 		fillsCh = "trade_fills"
 	}
 
-	// canal de erros (trades que não foram executados)
+	// trades that did not go through
 	errorsCh := strings.TrimSpace(os.Getenv("TRADE_ERRORS_CHANNEL"))
 	if errorsCh == "" {
 		errorsCh = "trade_errors"
@@ -145,19 +148,19 @@ func main() {
 		Password: strings.TrimSpace(os.Getenv("REDIS_PASSWORD")),
 	})
 	if _, err := rdb.Ping(ctx).Result(); err != nil {
-		log.Fatalf("❌ Erro Redis: %v", err)
+		log.Fatalf("❌ Redis: %v", err)
 	}
-	log.Println("✅ Redis conectado e pronto.")
+	log.Println("✅ Redis connected")
 
-	// Wallet + RPC (opcionais em DRY_RUN)
+	// Wallet + RPC (not needed in DRY_RUN)
 	var wallet *solana.Wallet
 	if privateKeyStr != "" && !dryRun {
 		w, err := solana.WalletFromPrivateKeyBase58(privateKeyStr)
 		if err != nil {
-			log.Fatalf("❌ Erro Wallet: %v", err)
+			log.Fatalf("❌ Wallet: %v", err)
 		}
 		wallet = w
-		log.Printf("💰 Carteira ativa: %s", wallet.PublicKey().String())
+		log.Printf("💰 Wallet: %s", wallet.PublicKey().String())
 	}
 
 	// Interface, not *rpc.Client: a nil pointer stored in it would not be nil.
@@ -172,19 +175,19 @@ func main() {
 	bus := &Bus{streams: streams, fillsCh: fillsCh, errorsCh: errorsCh}
 
 	guard := NewGuard(limits, wallet == nil, newRedisGuardStore(rdb, wallet == nil))
-	log.Printf("🛡️ Limites: %s", limits.Describe())
+	log.Printf("🛡️ Limits: %s", limits.Describe())
 	if limits.MaxDailySpend > 0 && cfg.AmountLamports > limits.MaxDailySpend {
-		log.Printf("⚠️ AMOUNT_LAMPORTS é maior que MAX_DAILY_SPEND_SOL: nenhuma compra vai passar")
+		log.Printf("⚠️ AMOUNT_LAMPORTS is above MAX_DAILY_SPEND_SOL: no BUY will go through")
 	}
 
 	// Signals older than this are dropped: after a restart we never replay a
 	// stale BUY at a price nobody approved.
 	maxAge := time.Duration(envInt("MAX_SIGNAL_AGE_SECONDS", 30)) * time.Second
 
-	log.Printf("🔫 Executor armado! Aguardando sinal em '%s'...", signalCh)
+	log.Printf("🔫 Executor ready, waiting for signals on '%s'", signalCh)
 	err = streams.Consume(ctx, signalCh, "executor", func(m StreamMsg) {
 		if stale(m, maxAge, time.Now()) {
-			log.Printf("⏭️ sinal antigo ignorado (%s, %v): %s", m.ID, m.Age(time.Now()).Round(time.Second), m.Payload)
+			log.Printf("⏭️ old signal ignored (%s, %v): %s", m.ID, m.Age(time.Now()).Round(time.Second), m.Payload)
 			bus.Error(ErrorEvent{Stage: "stale", Error: "signal older than MAX_SIGNAL_AGE_SECONDS: " + m.Payload})
 			return
 		}
@@ -196,10 +199,10 @@ func main() {
 		if sig.Mint == "" {
 			return
 		}
-		log.Printf("\n🚨 SINAL: action=%s mint=%s amount=%s", sig.Action, sig.Mint, sig.Amount)
+		log.Printf("🚨 SIGNAL action=%s mint=%s amount=%s", sig.Action, sig.Mint, sig.Amount)
 		go executeUltraTrade(chain, wallet, cfg, ultra, bus, guard, sig)
 	})
-	log.Fatalf("❌ consumer parou: %v", err)
+	log.Fatalf("❌ signals consumer stopped: %v", err)
 }
 
 // stale reports whether a signal is older than maxAge (0 disables the check).
@@ -215,7 +218,6 @@ func envInt(key string, def int) int {
 }
 
 func parseSignal(payload string) Signal {
-	// tenta JSON (novo)
 	var s Signal
 	if err := json.Unmarshal([]byte(payload), &s); err == nil && strings.TrimSpace(s.Mint) != "" {
 		s.Action = strings.ToUpper(strings.TrimSpace(s.Action))
@@ -227,7 +229,7 @@ func parseSignal(payload string) Signal {
 		return s
 	}
 
-	// fallback antigo: payload é só o mint (BUY)
+	// a bare mint is a BUY
 	return Signal{Action: "BUY", Mint: payload}
 }
 
@@ -254,7 +256,7 @@ type Config struct {
 	ExcludeRouters string
 	ExcludeDexes   string
 
-	// Manual mode (opcional)
+	// Manual mode (optional)
 	SlippageBps         *int
 	BroadcastFeeType    string
 	PriorityFeeLamports *uint64
@@ -270,13 +272,13 @@ func mustLoadConfig() Config {
 
 	inputMint := get("INPUT_MINT")
 	if inputMint == "" {
-		panic("INPUT_MINT vazio")
+		panic("INPUT_MINT is empty")
 	}
 
 	amtStr := get("AMOUNT_LAMPORTS")
 	amt, err := strconv.ParseUint(amtStr, 10, 64)
 	if err != nil || amt == 0 {
-		panic("AMOUNT_LAMPORTS inválido (inteiro > 0)")
+		panic("invalid AMOUNT_LAMPORTS (a whole number above 0)")
 	}
 
 	maxPI := 0.25
@@ -291,7 +293,7 @@ func mustLoadConfig() Config {
 	if v := get("MAX_SELL_PRICE_IMPACT_PCT"); v != "" {
 		f, err := strconv.ParseFloat(v, 64)
 		if err != nil || f <= 0 {
-			panic("MAX_SELL_PRICE_IMPACT_PCT inválido (fração > 0, ex.: 0.5)")
+			panic("invalid MAX_SELL_PRICE_IMPACT_PCT (a fraction above 0, like 0.5)")
 		}
 		maxSellPI = f
 	}
@@ -305,7 +307,7 @@ func mustLoadConfig() Config {
 
 	apiKey := get("JUP_API_KEY")
 	if apiKey == "" {
-		log.Println("⚠️ JUP_API_KEY vazio — Ultra pode exigir x-api-key (se der 401/403, preencha).")
+		log.Println("⚠️ JUP_API_KEY is empty: requests are limited, and Ultra may ask for one (401/403)")
 	}
 
 	cfg := Config{
@@ -384,9 +386,24 @@ func (uc *UltraClient) do(req *http.Request, out any) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		buf := new(bytes.Buffer)
 		_, _ = buf.ReadFrom(resp.Body)
-		return fmt.Errorf("Ultra HTTP %d: %s", resp.StatusCode, buf.String())
+		return &httpError{resp.StatusCode, buf.String()}
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// httpError is an answer from Ultra that isn't a success.
+type httpError struct {
+	status int
+	body   string
+}
+
+func (e *httpError) Error() string { return fmt.Sprintf("Ultra HTTP %d: %s", e.status, e.body) }
+
+// refused reports whether Ultra turned the request down (4xx), as opposed to
+// failing halfway through it.
+func refused(err error) bool {
+	var h *httpError
+	return errors.As(err, &h) && h.status >= 400 && h.status < 500
 }
 
 // UltraOrderResp is the subset of the Ultra /order response we use.
@@ -484,10 +501,10 @@ func (uc *UltraClient) GetOrder(ctx context.Context, cfg Config, taker, inputMin
 		return out, nil // quote only
 	}
 	if out.Transaction == "" {
-		return UltraOrderResp{}, errors.New("order retornou transaction vazio")
+		return UltraOrderResp{}, errors.New("the order has no transaction")
 	}
 	if out.RequestID == "" {
-		return UltraOrderResp{}, errors.New("order retornou requestId vazio")
+		return UltraOrderResp{}, errors.New("the order has no requestId")
 	}
 	return out, nil
 }
@@ -504,7 +521,6 @@ type UltraSwapEvent struct {
 	OutputAmount string `json:"outputAmount"`
 }
 
-// execute response tem inputAmountResult/outputAmountResult/swapEvents :contentReference[oaicite:4]{index=4}
 type UltraExecuteResp struct {
 	Status             string           `json:"status"`
 	Signature          string           `json:"signature"`
@@ -532,9 +548,9 @@ func (uc *UltraClient) Execute(ctx context.Context, signedTxB64, requestID strin
 	}
 	if strings.TrimSpace(out.Signature) == "" {
 		if out.Error != "" {
-			return UltraExecuteResp{}, fmt.Errorf("execute sem signature: %s", out.Error)
+			return UltraExecuteResp{}, fmt.Errorf("no signature from /execute: %s", out.Error)
 		}
-		return UltraExecuteResp{}, errors.New("execute retornou signature vazia")
+		return UltraExecuteResp{}, errors.New("no signature from /execute")
 	}
 	return out, nil
 }
@@ -544,7 +560,7 @@ var inFlight sync.Map // key -> struct{}
 func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra *UltraClient, bus *Bus, guard *Guard, sig Signal) {
 	key := strings.ToUpper(sig.Action) + ":" + sig.Mint
 	if _, loaded := inFlight.LoadOrStore(key, struct{}{}); loaded {
-		log.Printf("⏭️ Ignorando %s (já em execução)", key)
+		log.Printf("⏭️ %s ignored, one is already running", key)
 		return
 	}
 	defer inFlight.Delete(key)
@@ -568,7 +584,7 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 	case "SELL":
 		// SELL: input = token, output = SOL (cfg.InputMint)
 		if strings.TrimSpace(sig.Amount) == "" {
-			log.Printf("🛑 SELL sem amount (base units). Envie JSON com amount.")
+			log.Printf("🛑 SELL without an amount in base units")
 			return
 		}
 		inputMint = tokenMint
@@ -576,22 +592,27 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 		amount = strings.TrimSpace(sig.Amount)
 
 	default:
-		log.Printf("🛑 action inválida: %s", action)
+		log.Printf("🛑 invalid action: %s", action)
 		return
 	}
 
 	// 0) LIMITS: a BUY reserves its slot and its money before anything else.
 	// `outcome` follows how far the trade got.
 	outcome, maxImpact := NothingBought, cfg.MaxSellPriceImpact
+	if action == "SELL" && guard.AlreadySold(context.Background(), sig.ID) {
+		log.Printf("⏭️ SELL %s already done, this is a late retry", tokenMint)
+		return
+	}
+	bought := "" // token amount of a BUY
 	if action == "BUY" {
 		maxImpact = cfg.MaxPriceImpact
 		id, rejected := guard.Reserve(context.Background(), tokenMint, cfg.AmountLamports)
 		if rejected != nil {
-			log.Printf("🛡️ BUY bloqueado (%s): %s | %s", rejected.Rule, rejected.Detail, tokenMint)
+			log.Printf("🛡️ BUY blocked (%s): %s | %s", rejected.Rule, rejected.Detail, tokenMint)
 			bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "guard", Status: rejected.Rule, Error: rejected.Detail})
 			return
 		}
-		defer func() { guard.Settle(context.Background(), id, outcome) }()
+		defer func() { guard.Settle(context.Background(), id, outcome, parseTokens(bought)) }()
 	}
 
 	// 1) ORDER
@@ -605,34 +626,34 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 	}
 	order, err := ultra.GetOrder(ctxOrder, cfg, taker, inputMint, outputMint, amount)
 	if err != nil {
-		log.Printf("❌ Order falhou: %v", err)
+		log.Printf("❌ /order failed: %v", err)
 		bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "order", Error: err.Error()})
 		return
 	}
 
 	pi := order.ImpactFraction()
 	if pi > maxImpact {
-		log.Printf("🛑 Abortando: priceImpact=%.2f%% > max=%.2f%%", pi*100, maxImpact*100)
+		log.Printf("🛑 aborted: price impact %.2f%% > max %.2f%%", pi*100, maxImpact*100)
 		bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "price_impact",
 			Error: fmt.Sprintf("price impact %.2f%% > max %.2f%%", pi*100, maxImpact*100)})
 		return
 	}
 
-	// DRY_RUN: para aqui e simula o fill a partir da cotação
+	// DRY_RUN stops here and takes the quote as the fill
 	if wallet == nil {
 		fill := buildDryRunFill(order, action, tokenMint, time.Now())
-		log.Printf("🧪 [DRY] %s simulado em %v | in=%s out=%s usdIn=%.4f usdOut=%.4f",
+		log.Printf("🧪 [DRY] %s simulated in %v | in=%s out=%s usdIn=%.4f usdOut=%.4f",
 			action, time.Since(start), fill.InAmount, fill.OutAmount, fill.InUsdValue, fill.OutUsdValue)
-		outcome = Bought
-		recordSale(guard, fill)
+		outcome, bought, fill.Reason = Bought, fill.OutAmount, sig.Reason
+		recordSale(guard, fill, sig.ID)
 		bus.Fill(fill)
 		return
 	}
 
 	// 2) SIGN
-	signedB64, err := signOrderTx(wallet, order.Transaction)
+	signedB64, ownSig, err := signOrderTx(wallet, order.Transaction)
 	if err != nil {
-		log.Printf("❌ Assinatura: %v", err)
+		log.Printf("❌ signing: %v", err)
 		bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "sign", Error: err.Error()})
 		return
 	}
@@ -645,15 +666,37 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 	outcome = MaybeBought // from here on, an error doesn't mean nothing was sent
 	execOut, err := ultra.Execute(ctxExec, signedB64, order.RequestID)
 	if err != nil {
-		log.Printf("❌ Execute falhou: %v", err)
-		bus.Error(ErrorEvent{Action: action, Mint: tokenMint, Stage: "execute", Error: err.Error()})
-		return
+		// No answer is not a no: the transaction may have been sent. Its
+		// signature is known since we signed it, so ask the chain.
+		log.Printf("❌ /execute failed: %v", err)
+		result, detail := TxUnknown, "not checked on-chain"
+		if !refused(err) && chain != nil && !ownSig.IsZero() {
+			log.Printf("🔎 checking if it went through anyway | https://solscan.io/tx/%s", ownSig)
+			result, detail = waitForTx(context.Background(), chain, ownSig, 0, cfg.ConfirmTimeout, cfg.ConfirmPoll)
+		}
+		if result != TxConfirmed {
+			if result != TxUnknown {
+				outcome = NothingBought
+			}
+			event := ErrorEvent{Action: action, Mint: tokenMint, Stage: "execute", Status: result.String(), Error: fmt.Sprintf("%v (%s)", err, detail)}
+			if !ownSig.IsZero() {
+				event.Signature = ownSig.String()
+			}
+			if refused(err) {
+				event.Status = "refused"
+			}
+			bus.Error(event)
+			return
+		}
+		log.Println("✅ it did go through")
+		execOut = UltraExecuteResp{Status: "Success", Signature: ownSig.String(), InputAmountResult: order.InAmount, OutputAmountResult: order.OutAmount}
 	}
 
-	// Ultra devolve signature mesmo quando o swap falha: só "Success" vira fill.
+	// Ultra returns a signature even when the swap fails: only "Success" can
+	// become a fill.
 	if !execOut.Succeeded() {
 		outcome = NothingBought
-		log.Printf("❌ Swap falhou on-chain | status=%s code=%v error=%s | https://solscan.io/tx/%s",
+		log.Printf("❌ swap failed on-chain | status=%s code=%v error=%s | https://solscan.io/tx/%s",
 			execOut.Status, derefInt(execOut.Code), execOut.Error, execOut.Signature)
 		bus.Error(ErrorEvent{
 			Action: action, Mint: tokenMint, Stage: "execute",
@@ -662,11 +705,10 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 		return
 	}
 
-	log.Printf("📨 Ultra aceitou em %v | https://solscan.io/tx/%s", time.Since(start), execOut.Signature)
+	log.Printf("📨 accepted by Ultra in %v | https://solscan.io/tx/%s", time.Since(start), execOut.Signature)
 
-	// 4) CONFIRM: só vira fill o que a blockchain confirma. Enquanto isso o
-	// inFlight segura um SELL repetido para o mesmo mint.
-	// Mint da posição = tokenMint (tanto BUY quanto SELL)
+	// 4) CONFIRM: only what the chain confirms becomes a fill. Meanwhile
+	// inFlight holds back a repeated SELL of the same mint.
 	fill, failure := settleFill(context.Background(), chain, wallet.PublicKey(), cfg, FillEvent{
 		Action:      action,
 		Mint:        tokenMint,
@@ -675,47 +717,59 @@ func executeUltraTrade(chain chainRPC, wallet *solana.Wallet, cfg Config, ultra 
 		InUsdValue:  order.InUsdValue,
 		OutUsdValue: order.OutUsdValue,
 		Signature:   execOut.Signature,
+		Reason:      sig.Reason,
 	}, execOut.Slot)
 
 	if failure != nil {
-		log.Printf("❌ confirmação on-chain: %s | %s | https://solscan.io/tx/%s", failure.Status, failure.Error, failure.Signature)
+		log.Printf("❌ on-chain confirmation: %s | %s | https://solscan.io/tx/%s", failure.Status, failure.Error, failure.Signature)
 		bus.Error(*failure)
 	}
 	if fill == nil {
 		outcome = NothingBought
 		return
 	}
-	outcome = Bought
-	recordSale(guard, *fill)
+	outcome, bought = Bought, fill.OutAmount
+	recordSale(guard, *fill, sig.ID)
 	if !fill.Unconfirmed {
-		log.Printf("✅ CONFIRMADO on-chain em %v", time.Since(start))
+		log.Printf("✅ CONFIRMED on-chain in %v", time.Since(start))
 	}
 	fill.Ts = time.Now().Unix()
 	bus.Fill(*fill)
 }
 
-// recordSale updates the limits' ledger when the fill is a SELL.
-func recordSale(guard *Guard, fill FillEvent) {
+// recordSale updates the limits' ledger when the fill is a SELL, and remembers
+// that this decision was carried out. It must run before the fill is
+// published: after that, position-manager decides again from what is left.
+func recordSale(guard *Guard, fill FillEvent, id string) {
 	if fill.Action != "SELL" {
 		return
 	}
 	proceeds, err := strconv.ParseUint(fill.OutAmount, 10, 64)
 	if err != nil {
-		log.Printf("⚠️ limites: valor recebido inválido na venda de %s: %q (conta como zero)", fill.Mint, fill.OutAmount)
+		log.Printf("⚠️ limits: invalid amount received for %s: %q (counted as zero)", fill.Mint, fill.OutAmount)
 	}
-	guard.Sold(context.Background(), fill.Mint, proceeds)
+	guard.Sold(context.Background(), fill.Mint, parseTokens(fill.InAmount), proceeds)
+	guard.MarkSold(context.Background(), id)
+}
+
+// parseTokens reads a token amount, 0 when it is unknown.
+func parseTokens(s string) uint64 {
+	n, _ := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
+	return n
 }
 
 // signOrderTx decodes the base64 transaction returned by Ultra /order, signs it
-// with the wallet and returns it base64-encoded for /execute.
-func signOrderTx(wallet *solana.Wallet, txB64 string) (string, error) {
+// with the wallet and returns it base64-encoded for /execute, plus its
+// signature on the chain. That one is the fee payer's: it stays empty when
+// Jupiter pays the fee (gasless), because they sign last.
+func signOrderTx(wallet *solana.Wallet, txB64 string) (string, solana.Signature, error) {
 	txBytes, err := base64.StdEncoding.DecodeString(txB64)
 	if err != nil {
-		return "", fmt.Errorf("base64 decode tx: %w", err)
+		return "", solana.Signature{}, fmt.Errorf("base64 decode tx: %w", err)
 	}
 	tx, err := solana.TransactionFromBytes(txBytes)
 	if err != nil {
-		return "", fmt.Errorf("parse tx: %w", err)
+		return "", solana.Signature{}, fmt.Errorf("parse tx: %w", err)
 	}
 	if _, err := tx.Sign(func(key solana.PublicKey) *solana.PrivateKey {
 		if wallet.PublicKey().Equals(key) {
@@ -723,9 +777,14 @@ func signOrderTx(wallet *solana.Wallet, txB64 string) (string, error) {
 		}
 		return nil
 	}); err != nil {
-		return "", err
+		return "", solana.Signature{}, err
 	}
-	return tx.ToBase64()
+	var sig solana.Signature
+	if len(tx.Signatures) > 0 {
+		sig = tx.Signatures[0]
+	}
+	b64, err := tx.ToBase64()
+	return b64, sig, err
 }
 
 // Succeeded reports whether Ultra confirmed the swap.

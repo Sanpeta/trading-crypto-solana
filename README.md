@@ -157,8 +157,9 @@ A plain string containing only the mint is also accepted.
 // BUY (a plain string with only the mint is accepted too)
 { "action": "BUY", "mint": "<TOKEN_MINT>", "source": "risk-guard" }
 
-// SELL — amount is in token base units (required)
-{ "action": "SELL", "mint": "<TOKEN_MINT>", "amount": "813498" }
+// SELL — amount is in token base units (required), all of it or a part
+// reason: copied to the fill · id: a retry with the same id is never sold twice (both optional)
+{ "action": "SELL", "mint": "<TOKEN_MINT>", "amount": "813498", "reason": "take_profit", "id": "<TOKEN_MINT>:1767225601:813498" }
 ```
 </details>
 
@@ -175,7 +176,8 @@ A plain string containing only the mint is also accepted.
   "outUsdValue": 1.90,
   "signature": "<TX_SIGNATURE>",
   "ts": 1767225601,
-  "dryRun": false
+  "dryRun": false,
+  "reason": "take_profit"
 }
 ```
 </details>
@@ -246,7 +248,8 @@ and without a fill they would sit there with no stop loss.
 `info`. Flag codes are stable, messages are not: match on `code`.
 </details>
 
-**Redis keys** (position-manager): `positions` (set of open mints) and `pos:<mint>` (hash: `amount`, `entryUsd`, `entryTs`, `peakPnlPct`).
+**Redis keys** (position-manager): `positions` (set of open mints) and `pos:<mint>` (hash: `initialAmount`, `amount` left, `entryUsd`
+of what is left, `realizedUsd` from partial sales, `entryTs`, `peakPnlPct`, `lastUsd`, `lastPnlPct`, `lastTs`, `dryRun`).
 
 ## 🛡 Risk engine
 
@@ -316,8 +319,19 @@ and sells when the first rule matches:
 |---|---|---|---|
 | ⏳ Max hold | `MAX_HOLD_SECONDS` | `600` | position age ≥ limit |
 | 🛑 Stop loss | `STOP_LOSS_PCT` | `0.10` | pnl ≤ −10% |
-| ✅ Take profit | `TAKE_PROFIT_PCT` | `0.20` | pnl ≥ +20% |
+| ⚖️ Breakeven stop | `BREAKEVEN_AFTER_PCT` | off | peak reached this level **and** pnl is back to zero; replaces the stop loss from then on |
+| ✅ Take profit | `TAKE_PROFIT_PCT` | `0.20` | pnl ≥ +20%, sells everything |
+| 🪜 Laddered take profit | `TAKE_PROFIT_LADDER` | off | sells in parts; replaces the take profit |
 | 📉 Trailing stop | `TRAIL_ACTIVATE_PCT` / `TRAIL_DROP_PCT` | `0.10` / `0.06` | peak ≥ +10% **and** pnl dropped ≥ 6 p.p. from peak |
+
+With `TAKE_PROFIT_LADDER=0.30:0.50,0.80:0.25`, half is sold at +30% and another quarter at +80%. The last quarter rides
+until one of the other rules sells it. The shares are of the amount originally bought.
+
+After a partial sale, `entry_usd` is the cost of what is left, so `pnl` keeps its meaning. Every fill carries a `reason`
+(`max_hold`, `stop_loss`, `breakeven`, `take_profit`, `trailing_stop`), which the recorder keeps.
+
+A SELL that fails is sent again after 2, 4, 8… seconds, up to `SELL_RETRY_SECONDS`. One whose result is unknown waits
+the full time. Each decision to sell has an id, and the executor never carries out the same one twice.
 
 ## 🚀 Quick start
 
@@ -526,17 +540,20 @@ Tables: `tokens`, `decisions`, `price_checks`, `trades`, `trade_errors`, `price_
 | `REDIS_ADDR` | | `redis://redis:6379` | Redis URL or `host:port` |
 | `REDIS_PASSWORD` / `REDIS_DB` | | — / `0` | Redis auth / db |
 | `TRADE_FILLS_CHANNEL` | | `trade_fills` | Input channel |
+| `TRADE_ERRORS_CHANNEL` | | `trade_errors` | Input channel, to retry failed SELLs soon |
 | `TRADE_SIGNAL_CHANNEL` | | `trade_signal` | Output channel (SELL) |
 | `JUP_API_KEY` / `JUP_BASE` | | — / `https://api.jup.ag` | Jupiter |
 | `TAKER_PUBKEY` | | — | Public key of the wallet (improves quotes) |
 | `OUTPUT_MINT` | | WSOL | Sell back to this mint |
 | `TAKE_PROFIT_PCT` | | `0.20` | Take profit |
+| `TAKE_PROFIT_LADDER` | | — | `<profit>:<share>,…`, sells in parts instead of `TAKE_PROFIT_PCT` |
 | `STOP_LOSS_PCT` | | `0.10` | Stop loss |
+| `BREAKEVEN_AFTER_PCT` | | `0` | Move the stop to zero once PnL has been this high (0 = disabled) |
 | `MAX_HOLD_SECONDS` | | `600` | Max hold time (0 = disabled) |
 | `TRAIL_ACTIVATE_PCT` | | `0.10` | Peak needed to arm the trailing stop |
 | `TRAIL_DROP_PCT` | | `0.06` | Drop from peak that triggers the sell |
 | `CHECK_INTERVAL_SECONDS` | | `2` | Mark-to-market interval |
-| `SELL_RETRY_SECONDS` | | `30` | Wait this long for a SELL fill before sending the SELL again |
+| `SELL_RETRY_SECONDS` | | `30` | Longest wait before sending a SELL again |
 </details>
 
 <details>
@@ -620,9 +637,10 @@ Being honest about the current state helps contributors pick what to work on:
   December 2026. Raydium CPMM / LaunchLab, Meteora and tokens still on the Pump.fun curve are not covered yet.
 - Liquidity is checked when the token is approved, not afterwards. Most graduated tokens lose nearly all of it within
   hours (35 of 44 sampled), so positions are exposed to a sudden drain.
-- If the executor is killed between `/execute` and the on-chain confirmation, or `/execute` never answers, that trade's
-  fill is not recorded, so its tokens have no stop loss. The money still counts against the daily spend.
-- Test coverage is partial: the risk scoring (#27) and the exit rules (#28) are not covered yet.
+- If the executor is killed between `/execute` and the on-chain confirmation, that trade's fill is not recorded, so its
+  tokens have no stop loss. The same happens if `/execute` never answers for a *gasless* trade (Jupiter pays the fee, so
+  the signature to look for isn't known). The money still counts against the daily spend.
+- Test coverage is partial: the risk scoring as a whole (#27) is not covered yet.
 
 ## 🗺 Roadmap
 
