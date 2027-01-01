@@ -815,13 +815,20 @@ func signOrderTx(wallet *solana.Wallet, txB64 string) (string, solana.Signature,
 	if err != nil {
 		return "", solana.Signature{}, fmt.Errorf("parse tx: %w", err)
 	}
-	if _, err := tx.Sign(func(key solana.PublicKey) *solana.PrivateKey {
-		if wallet.PublicKey().Equals(key) {
-			return &wallet.PrivateKey
+	// Partial, because we may not be the only signer: Jupiter signs when it pays
+	// the fee, and market makers when they take part.
+	signed := false
+	if _, err := tx.PartialSign(func(key solana.PublicKey) *solana.PrivateKey {
+		if !wallet.PublicKey().Equals(key) {
+			return nil
 		}
-		return nil
+		signed = true
+		return &wallet.PrivateKey
 	}); err != nil {
 		return "", solana.Signature{}, err
+	}
+	if !signed {
+		return "", solana.Signature{}, fmt.Errorf("the order is not for wallet %s", wallet.PublicKey())
 	}
 	var sig solana.Signature
 	if len(tx.Signatures) > 0 {

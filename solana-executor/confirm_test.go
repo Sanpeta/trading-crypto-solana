@@ -294,6 +294,58 @@ func TestLiveTradeConfirmation(t *testing.T) {
 	}
 }
 
+// When Jupiter pays the fee, or a market maker takes part, the transaction has
+// other signers too. We sign our part and leave theirs empty: they sign after
+// /execute. This is how a wallet with almost no SOL can still sell.
+func TestOrdersWithOtherSigners(t *testing.T) {
+	wallet, jupiter := solana.NewWallet(), solana.NewWallet().PublicKey()
+	order := func(payer solana.PublicKey, signers ...solana.PublicKey) string {
+		metas := solana.AccountMetaSlice{}
+		for _, s := range signers {
+			metas = append(metas, solana.Meta(s).SIGNER().WRITE())
+		}
+		tx, err := solana.NewTransaction([]solana.Instruction{solana.NewInstruction(solana.TokenProgramID, metas, []byte{1})}, solana.Hash{9}, solana.TransactionPayer(payer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx.MustToBase64()
+	}
+	for _, c := range []struct {
+		name  string
+		order string
+		ours  int // index of our signature
+	}{
+		{"only us", order(wallet.PublicKey(), wallet.PublicKey()), 0},
+		{"Jupiter pays the fee", order(jupiter, wallet.PublicKey()), 1},
+		{"a market maker signs too", order(wallet.PublicKey(), wallet.PublicKey(), jupiter), 0},
+	} {
+		signed, chainSig, err := signOrderTx(wallet, c.order)
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		tx, err := solana.TransactionFromBase64(signed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		message, _ := tx.Message.MarshalBinary()
+		if !tx.Signatures[c.ours].Verify(wallet.PublicKey(), message) {
+			t.Errorf("%s: our signature is wrong", c.name)
+		}
+		for i, s := range tx.Signatures {
+			if i != c.ours && !s.IsZero() {
+				t.Errorf("%s: signed for someone else", c.name)
+			}
+		}
+		if (c.ours == 0) != (chainSig == tx.Signatures[c.ours]) || (c.ours != 0) != chainSig.IsZero() {
+			t.Errorf("%s: signature on the chain = %v", c.name, chainSig)
+		}
+	}
+	if _, _, err := signOrderTx(wallet, order(jupiter, jupiter)); err == nil {
+		t.Error("an order that doesn't need our signature is not ours")
+	}
+}
+
 func TestDryRunNeverTouchesTheChain(t *testing.T) {
 	cfg := fakeUltra(t, solana.NewWallet())
 	node := &fakeRPC{slot: 200, status: always(stConfirmed)}
