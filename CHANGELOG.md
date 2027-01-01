@@ -14,6 +14,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - **Deciding yourself**: with `AUTO_BUY=false` approved tokens are announced, not
   bought.
 - Decisions carry the token's name and symbol.
+- **`make setup` asks for your keys once** and puts them in every `.env` that
+  needs them (#67). **`make doctor`** tests the keys, the RPC and the settings,
+  and says what to fix before you start.
+- **JSON Schemas** for every stream, in [`schemas/`](schemas) (#49), with real
+  messages as examples. The services are tested against them.
 - **risk-guard checks that a token can be sold** (#56): it quotes the sale of
   what it would buy and rejects tokens with no way out, or that lose more than
   `MAX_ROUND_TRIP_LOSS` (default 15%) on the round trip.

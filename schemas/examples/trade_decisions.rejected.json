@@ -1,0 +1,67 @@
+{
+  "mint": "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+  "sig": "5555555555555555555555555555555555555555555555555555555555555555555555555555555555555555",
+  "source": "pumpswap_create_pool",
+  "pass": false,
+  "auto_buy": true,
+  "score": -72,
+  "blocked_by": [
+    "top10",
+    "creator_share",
+    "liquidity"
+  ],
+  "flags": [
+    {
+      "code": "top10",
+      "severity": "critical",
+      "message": "Top 10 holders have 89.78% > 35.00%"
+    },
+    {
+      "code": "creator_share",
+      "severity": "critical",
+      "message": "The creator holds 32.84% > 3.00%"
+    },
+    {
+      "code": "liquidity",
+      "severity": "critical",
+      "message": "Not enough liquidity: 4.84 SOL in the pool < 20 SOL"
+    }
+  ],
+  "reasons": [
+    "Top 10 holders have 89.78% > 35.00%",
+    "The creator holds 32.84% > 3.00%",
+    "Not enough liquidity: 4.84 SOL in the pool < 20 SOL"
+  ],
+  "metrics": {
+    "name": "Example token",
+    "symbol": "EXAMPLE",
+    "token_program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "token_extensions": [
+      "MetadataPointer",
+      "TokenMetadata"
+    ],
+    "mint_authority": null,
+    "freeze_authority": null,
+    "supply_raw": "2000000000000000",
+    "decimals": 6,
+    "top10_pct": 0.897779998353756,
+    "pool_pct": 0.1020103146281975,
+    "creator": "ExampLeCreator11111111111111111111111111111",
+    "creator_pct": 0.328379892130745,
+    "creator_tokens_24h": 1,
+    "dev_wallet_pct": null,
+    "price_usd": 1.4642191383941565e-06,
+    "ultra_price_impact": 0.004699110110023369,
+    "ultra_slippage_bps": 0,
+    "ultra_fees_sol": {
+      "signature": 0.0,
+      "priority": 0.0,
+      "rent": 0.0,
+      "est_total_in_plus_fees": 0.1
+    },
+    "round_trip_loss": 0.06101782,
+    "liquidity_sol": 4.844698288,
+    "lp_mint_guess": null,
+    "lp_locked_pct": 1.0
+  }
+}

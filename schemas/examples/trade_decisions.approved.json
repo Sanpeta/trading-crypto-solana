@@ -1,0 +1,43 @@
+{
+  "mint": "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+  "sig": "5555555555555555555555555555555555555555555555555555555555555555555555555555555555555555",
+  "source": "pumpswap_create_pool",
+  "pass": true,
+  "auto_buy": true,
+  "score": 58,
+  "blocked_by": [],
+  "flags": [],
+  "reasons": [],
+  "metrics": {
+    "name": "Example token",
+    "symbol": "EXAMPLE",
+    "token_program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "token_extensions": [
+      "MetadataPointer",
+      "TokenMetadata"
+    ],
+    "mint_authority": null,
+    "freeze_authority": null,
+    "supply_raw": "999997369778952",
+    "decimals": 6,
+    "top10_pct": 0.24048389358761263,
+    "pool_pct": 0.20052096341276154,
+    "creator": "ExampLeCreator11111111111111111111111111111",
+    "creator_pct": null,
+    "creator_tokens_24h": 1,
+    "dev_wallet_pct": null,
+    "price_usd": 2.6886062768076337e-05,
+    "ultra_price_impact": 0.07704734560891001,
+    "ultra_slippage_bps": 0,
+    "ultra_fees_sol": {
+      "signature": 0.0,
+      "priority": 0.0,
+      "rent": 0.0,
+      "est_total_in_plus_fees": 0.1
+    },
+    "round_trip_loss": 0.031652450000000054,
+    "liquidity_sol": 70.596889087,
+    "lp_mint_guess": null,
+    "lp_locked_pct": 1.0
+  }
+}

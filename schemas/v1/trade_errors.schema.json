@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Sanpeta/trading-crypto-solana/main/schemas/v1/trade_errors.schema.json",
+  "title": "Trade error",
+  "description": "Stream trade_errors: an order that was not carried out.",
+  "type": "object",
+  "required": [
+    "action",
+    "mint",
+    "stage",
+    "error",
+    "ts"
+  ],
+  "properties": {
+    "action": {
+      "enum": [
+        "BUY",
+        "SELL",
+        ""
+      ],
+      "description": "Empty when the signal was not read (stage stale)"
+    },
+    "mint": {
+      "type": "string",
+      "description": "Token mint address. Empty when the signal was not read (stage stale)"
+    },
+    "stage": {
+      "enum": [
+        "guard",
+        "mode",
+        "order",
+        "price_impact",
+        "sign",
+        "execute",
+        "confirm",
+        "stale"
+      ],
+      "description": "How far it got"
+    },
+    "status": {
+      "type": "string",
+      "description": "guard: the limit that stopped it. execute and confirm: failed, dropped, refused or unknown (it may have gone through)"
+    },
+    "code": {
+      "type": "integer",
+      "description": "Error code from Jupiter"
+    },
+    "error": {
+      "type": "string",
+      "description": "For people to read"
+    },
+    "signature": {
+      "type": "string",
+      "description": "Transaction, if there is one"
+    },
+    "ts": {
+      "type": "integer",
+      "description": "Unix time, in seconds"
+    }
+  }
+}

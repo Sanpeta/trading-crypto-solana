@@ -1,0 +1,8 @@
+{
+  "action": "BUY",
+  "mint": "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+  "stage": "guard",
+  "status": "daily_loss",
+  "error": "down 0.11 SOL in 24h counting open positions, limit 0.1",
+  "ts": 1767225601
+}

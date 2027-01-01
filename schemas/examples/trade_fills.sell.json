@@ -1,0 +1,12 @@
+{
+  "action": "SELL",
+  "mint": "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+  "inAmount": "265893212459",
+  "outAmount": "51057695",
+  "inUsdValue": 3.00855713543527,
+  "outUsdValue": 3.0556786934296554,
+  "signature": "DRYRUN-1798782105-EKpQGS",
+  "ts": 1798782105,
+  "dryRun": true,
+  "reason": "take_profit"
+}

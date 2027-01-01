@@ -184,12 +184,14 @@ func TestScrubSecrets(t *testing.T) {
 type memBus struct {
 	mu  sync.Mutex
 	out map[string][]string
+	t   *testing.T
 }
 
 func (m *memBus) Publish(_ context.Context, stream, payload string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.out[stream] = append(m.out[stream], payload)
+	fitsSchema(m.t, "trade_"+stream, payload) // trade_fills, trade_errors
 	return nil
 }
 
@@ -255,7 +257,7 @@ func TestLiveTradeConfirmation(t *testing.T) {
 				return tokenBal(wallet.PublicKey().String(), testMint, amount)
 			}
 			chain := (&fakeRPC{slot: 200, status: always(c.status), tx: txResult(bal(c.pre), bal(c.post))}).start(t)
-			mem := &memBus{out: map[string][]string{}}
+			mem := &memBus{out: map[string][]string{}, t: t}
 			bus := &Bus{streams: mem, fillsCh: "fills", errorsCh: "errors"}
 			c.signal.Mint = testMint
 
@@ -295,7 +297,7 @@ func TestLiveTradeConfirmation(t *testing.T) {
 func TestDryRunNeverTouchesTheChain(t *testing.T) {
 	cfg := fakeUltra(t, solana.NewWallet())
 	node := &fakeRPC{slot: 200, status: always(stConfirmed)}
-	mem := &memBus{out: map[string][]string{}}
+	mem := &memBus{out: map[string][]string{}, t: t}
 	executeUltraTrade(node.start(t), nil, cfg, NewUltraClient(cfg),
 		&Bus{streams: mem, fillsCh: "fills", errorsCh: "errors"}, noLimits(), Signal{Action: "BUY", Mint: testMint})
 	if node.calls != 0 {

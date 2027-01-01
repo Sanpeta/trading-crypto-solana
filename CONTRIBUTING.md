@@ -8,15 +8,14 @@ Thanks for helping! This project is a small, readable, multi-language
 1. **Never commit secrets.** Only `*.env.example` files with placeholders belong in git.
 2. **Never test with real funds by default.** Use a throwaway wallet with a few cents of SOL.
 3. Keep services independent: they talk **only** through Redis channels.
-   If you change a payload, update the *Message contracts* section of the README.
+   If you change a payload, update its schema in [`schemas/`](schemas) and the *Message contracts* section of the README.
 
 ## Dev setup
 
 ```bash
 git clone https://github.com/Sanpeta/trading-crypto-solana.git
 cd trading-crypto-solana
-for s in solana-scanner risk-guard solana-executor position-manager dashboard recorder notifier; do cp $s/.env.example $s/.env; done
-cp .env.example .env
+make setup && make doctor
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d redis postgres
 ```
 
@@ -60,8 +59,8 @@ CI also runs gitleaks on every push and pull request.
 ## Good first contributions
 
 Look for issues labelled **`good first issue`**, or pick something from the
-[Roadmap](README.md#-roadmap) — `DRY_RUN` mode, unit tests for the risk scoring,
-and new scanners (PumpSwap, Meteora, Raydium CPMM) are great starting points.
+[Roadmap](README.md#-roadmap) — unit tests for the risk scoring and new scanners
+(Meteora, Raydium CPMM, the Pump.fun curve) are great starting points.
 
 ## Code of conduct
 

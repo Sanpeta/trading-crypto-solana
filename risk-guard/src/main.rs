@@ -1102,6 +1102,42 @@ mod tests {
     }
 
     #[test]
+    fn messages_fit_the_schema() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../schemas/v1/trade_decisions.schema.json")).unwrap();
+        let mut found = Findings::default();
+        found.flag(Critical, "top10", 50, "x");
+        let decision = Decision {
+            mint: "m".into(),
+            sig: None,
+            source: None,
+            pass: false,
+            auto_buy: true,
+            score: found.score,
+            blocked_by: found.blocked_by(),
+            reasons: found.reasons(),
+            flags: found.flags,
+            metrics: Metrics {
+                ultra_fees_sol: Some(FeesSol { signature: 0.0, priority: 0.0, rent: 0.0, est_total_in_plus_fees: 0.0 }),
+                ..Default::default()
+            },
+        };
+        fn described(value: &serde_json::Value, schema: &serde_json::Value, path: &str) {
+            for (name, v) in value.as_object().unwrap() {
+                let about = &schema["properties"][name];
+                assert!(about.is_object(), "{path}{name} is not in the schema");
+                if v.is_object() {
+                    described(v, about, &format!("{path}{name}."));
+                }
+            }
+        }
+        let fields = serde_json::to_value(&decision).unwrap();
+        described(&fields, &schema, "");
+        described(&fields["flags"][0], &schema["properties"]["flags"]["items"], "flags.");
+        assert!(schema["required"].as_array().unwrap().iter().all(|name| fields.get(name.as_str().unwrap()).is_some()));
+    }
+
+    #[test]
     fn a_token_must_be_sellable() {
         let judge = |buy: Option<QuoteError>, sell| {
             let (mut found, mut metrics) = (Findings::default(), Metrics::default());

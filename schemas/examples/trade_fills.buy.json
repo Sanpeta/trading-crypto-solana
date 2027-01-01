@@ -1,0 +1,12 @@
+{
+  "action": "BUY",
+  "mint": "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+  "inAmount": "100000000",
+  "outAmount": "349532220",
+  "inUsdValue": 5.984648012727231,
+  "outUsdValue": 5.973904808675086,
+  "signature": "DRYRUN-1798782035-EKpQGS",
+  "ts": 1798782035,
+  "dryRun": true,
+  "reason": "manual"
+}

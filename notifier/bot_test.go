@@ -143,6 +143,7 @@ func (b *testBot) signals() []string {
 	var out []string
 	for _, m := range msgs {
 		out = append(out, m.Values["data"].(string))
+		fitsSchema(b.t, "trade_signal", m.Values["data"].(string))
 	}
 	return out
 }

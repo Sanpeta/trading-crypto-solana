@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [solana-executor, position-manager, dashboard, notifier]
+        service: [solana-executor, position-manager, dashboard, notifier, schemas]
     defaults:
       run:
         working-directory: ${{ matrix.service }}
@@ -107,13 +107,12 @@ jobs:
           cmp risk-guard/src/retry.rs solana-scanner/src/retry.rs
 
   compose:
-    name: docker compose config
+    name: docker compose config and scripts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Use example env files
-        run: |
-          cp .env.example .env
-          for s in solana-scanner risk-guard solana-executor position-manager dashboard recorder notifier; do cp $s/.env.example $s/.env; done
+      - run: shellcheck -x scripts/*.sh
+      - name: Create the env files from the templates
+        run: scripts/setup.sh </dev/null
       - run: docker compose config --quiet
       - run: docker compose -f docker-compose.yml -f docker-compose.dev.yml config --quiet

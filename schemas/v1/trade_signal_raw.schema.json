@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Sanpeta/trading-crypto-solana/main/schemas/v1/trade_signal_raw.schema.json",
+  "title": "Raw signal",
+  "description": "Stream trade_signal_raw: a token worth analyzing. Anyone can publish one. A message with only the mint, not in JSON, is also accepted.",
+  "type": "object",
+  "required": [
+    "mint"
+  ],
+  "properties": {
+    "mint": {
+      "type": "string",
+      "description": "Token mint address",
+      "pattern": "^[1-9A-HJ-NP-Za-km-z]{32,44}$"
+    },
+    "sig": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Transaction that created the pool. Needed to measure Raydium pools"
+    },
+    "source": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Where it was found: pumpswap_create_pool, raydium_initialize2, or the name of your own scanner"
+    },
+    "ts": {
+      "type": "integer",
+      "description": "Unix time, in seconds"
+    }
+  }
+}
