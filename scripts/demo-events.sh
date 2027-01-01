@@ -27,26 +27,30 @@ if [[ "${1:-}" == "--clean" ]]; then
   echo "demo positions removed"; exit 0
 fi
 
-decision() { # mint pass score reasons_json top10 pool impact
-  r XADD trade_decisions '*' data "{\"mint\":\"$1\",\"sig\":null,\"pass\":$2,\"score\":$3,\"reasons\":$4,\"metrics\":{\"token_program\":\"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA\",\"mint_authority\":null,\"freeze_authority\":null,\"supply_raw\":\"1000000000000000\",\"decimals\":6,\"top10_pct\":$5,\"pool_pct\":$6,\"dev_wallet_pct\":null,\"ultra_price_impact\":$7,\"ultra_slippage_bps\":300,\"ultra_fees_sol\":null,\"lp_mint_guess\":null,\"lp_locked_pct\":0.99}}"
+# flag <code> <severity> <message>
+flag() { printf '{"code":"%s","severity":"%s","message":"%s"}' "$1" "$2" "$3"; }
+decision() { # mint symbol pass score blocked_by flags top10 pool impact
+  local reasons
+  reasons=$(printf '%s' "$6" | grep -o '"message":"[^"]*"' | cut -d: -f2- | paste -sd, -) || true
+  r XADD trade_decisions '*' data "{\"mint\":\"$1\",\"sig\":null,\"source\":\"demo\",\"pass\":$3,\"auto_buy\":true,\"score\":$4,\"blocked_by\":[$5],\"flags\":[$6],\"reasons\":[$reasons],\"metrics\":{\"name\":\"$2\",\"symbol\":\"$2\",\"token_program\":\"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA\",\"token_extensions\":[],\"mint_authority\":null,\"freeze_authority\":null,\"supply_raw\":\"1000000000000000\",\"decimals\":6,\"top10_pct\":$7,\"pool_pct\":$8,\"creator_pct\":0.004,\"creator_tokens_24h\":1,\"dev_wallet_pct\":null,\"ultra_price_impact\":$9,\"ultra_slippage_bps\":300,\"ultra_fees_sol\":null,\"round_trip_loss\":0.027,\"liquidity_sol\":68.4,\"lp_mint_guess\":null,\"lp_locked_pct\":0.99}}"
 }
-fill() { # action mint in out usdIn usdOut
-  r XADD trade_fills '*' data "{\"action\":\"$1\",\"mint\":\"$2\",\"inAmount\":\"$3\",\"outAmount\":\"$4\",\"inUsdValue\":$5,\"outUsdValue\":$6,\"signature\":\"DRYRUN-$now-${2:0:6}\",\"ts\":$now,\"dryRun\":true}"
+fill() { # action mint in out usdIn usdOut [reason]
+  r XADD trade_fills '*' data "{\"action\":\"$1\",\"mint\":\"$2\",\"inAmount\":\"$3\",\"outAmount\":\"$4\",\"inUsdValue\":$5,\"outUsdValue\":$6,\"signature\":\"DRYRUN-$now-${2:0:6}\",\"ts\":$now,\"dryRun\":true${7:+,\"reason\":\"$7\"}}"
 }
 
-decision "$JUP"    false -42 '["Top10 muito concentrado: 61.20% > 35.00%"]' 0.612 0.21 0.004; sleep 0.4
-decision "$POPCAT" true   38 '[]' 0.184 0.33 0.011; sleep 0.4
+decision "$JUP" JUP false -42 '"top10"' "$(flag top10 critical 'Top 10 holders have 61.20% > 35.00%')" 0.612 0.21 0.004; sleep 0.4
+decision "$POPCAT" POPCAT true 38 '' '' 0.184 0.33 0.011; sleep 0.4
 fill BUY "$POPCAT" 10000000 7310452 1.91 1.89; sleep 0.4
-decision "$WIF"    true   36 '["LP não parece lockado/burned o suficiente: 82.00% < 90.00% (REQUIRE_LP_LOCKED=false)"]' 0.221 0.29 0.008; sleep 0.4
+decision "$WIF" WIF true 36 '' "$(flag lp_not_locked warn 'LP burned or locked: 82.00% < 90.00% (REQUIRE_LP_LOCKED=false)')" 0.221 0.29 0.008; sleep 0.4
 fill BUY "$WIF" 10000000 1022871 1.91 1.90; sleep 0.4
-r XADD trade_errors '*' data "{\"action\":\"BUY\",\"mint\":\"$JUP\",\"stage\":\"price_impact\",\"error\":\"priceImpact 0.312000 > max 0.250000\",\"ts\":$now}"; sleep 0.4
-decision "$BONK"   false -95 '["mintAuthority != None (mintável)","freezeAuthority != None (freezable)"]' 0.402 0.12 0.002; sleep 0.4
-fill SELL "$BONK" 812349011 10421337 2.01 2.21
+r XADD trade_errors '*' data "{\"action\":\"BUY\",\"mint\":\"$JUP\",\"stage\":\"price_impact\",\"error\":\"price impact 31.20% > max 25.00%\",\"ts\":$now}"; sleep 0.4
+decision "$BONK" BONK false -95 '"mint_authority","freeze_authority"' "$(flag mint_authority critical 'Mint authority is set: more supply can be created'),$(flag freeze_authority critical 'Freeze authority is set: your tokens can be frozen')" 0.402 0.12 0.002; sleep 0.4
+fill SELL "$BONK" 812349011 10421337 2.01 2.21 take_profit
 
 if [[ "${1:-}" == "--seed-positions" ]]; then
   seed() { # mint amount entryUsd ageSec peak last
     r SADD positions "$1"
-    r HSET "pos:$1" amount "$2" entryUsd "$3" entryTs $((now - $4)) peakPnlPct "$5" \
+    r HSET "pos:$1" initialAmount "$2" amount "$2" entryUsd "$3" entryTs $((now - $4)) peakPnlPct "$5" \
       lastPnlPct "$6" lastUsd "$(awk -v e="$3" -v p="$6" 'BEGIN{printf "%.6f", e*(1+p)}')" lastTs "$now" dryRun true
   }
   seed "$POPCAT" 7310452   1.91  95 0.142  0.087

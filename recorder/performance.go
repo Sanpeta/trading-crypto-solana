@@ -7,6 +7,7 @@ import (
 	"io"
 	"slices"
 	"sort"
+	"strconv"
 	"text/tabwriter"
 	"time"
 )
@@ -157,7 +158,7 @@ func (s *Store) TradingReport(ctx context.Context, w io.Writer, days int, costsS
 		fmt.Fprintln(w, "\nNo trades recorded yet.")
 		return nil
 	}
-	fmt.Fprintf(w, "\nAfter %g SOL of network costs per position. Paper trades fill at the quoted price;\nreal ones can do worse when the price moves fast.\n", costsSol)
+	fmt.Fprintf(w, "\nAfter %s SOL of network costs per position. Paper trades fill at the quoted price;\nreal ones can do worse when the price moves fast.\n", strconv.FormatFloat(costsSol, 'f', -1, 64))
 	return nil
 }
 

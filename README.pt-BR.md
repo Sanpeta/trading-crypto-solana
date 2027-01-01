@@ -96,7 +96,7 @@ Os serviços conversam por **Redis Streams** com consumer groups: mensagem publi
 | `recorder` | Go | todos os streams, `pos:*` | Postgres | ❌ |
 | `notifier` | Go | `trade_decisions`, `trade_fills`, `trade_errors`, `pos:*` | Telegram, `trade_signal` (seus toques) | ❌ |
 
-Os formatos JSON de cada canal estão em [Message contracts](README.md#-message-contracts-redis).
+Os formatos JSON de cada canal estão em [Message contracts](README.md#-message-contracts-redis) e, como JSON Schema, em [`schemas/`](schemas).
 
 ## 🛡 Motor de risco
 
@@ -205,16 +205,19 @@ o executor começa em `DRY_RUN=true`.
 git clone https://github.com/Sanpeta/trading-crypto-solana.git
 cd trading-crypto-solana
 
-# cria os .env a partir dos templates (ignorados pelo git — nunca commite)
+# cria os .env, pergunta a URL do RPC e a chave da Jupiter uma vez e coloca onde precisa
 make setup
-# preencha as URLs do RPC e a API key da Jupiter em cada */.env
+# testa as chaves, o RPC e as configurações, e diz o que corrigir
+make doctor
 
-# imagens prontas (amd64/arm64) do GHCR: não compila nada
-make pull up
+# imagens prontas (amd64/arm64) do GHCR: não compila nada. Roda em simulação
+make pull up-dry
 make logs
 ```
 
-Para compilar do código: `docker compose up -d --build`. `make up-dry` força o executor em DRY_RUN, e `make` lista todos os comandos.
+Os `.env` são ignorados pelo git: nunca commite. O `make setup` nunca muda um valor já preenchido, então pode rodar de
+novo depois de atualizar. Para compilar do código: `docker compose up -d --build`. O `make up` segue o `DRY_RUN` do
+`solana-executor/.env`, e `make` lista todos os comandos.
 
 Acompanhe pelo dashboard em **http://localhost:8080** (para ver sem mainnet:
 `docker compose up -d redis dashboard && scripts/demo-events.sh --seed-positions`). Ou direto no Redis:

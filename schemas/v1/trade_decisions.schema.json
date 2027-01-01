@@ -1,0 +1,257 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Sanpeta/trading-crypto-solana/main/schemas/v1/trade_decisions.schema.json",
+  "title": "Decision",
+  "description": "Streams trade_decisions (every token) and trade_reject (only the rejected ones): the result of an analysis.",
+  "type": "object",
+  "required": [
+    "mint",
+    "pass",
+    "score",
+    "blocked_by",
+    "flags",
+    "reasons",
+    "metrics"
+  ],
+  "properties": {
+    "mint": {
+      "type": "string",
+      "description": "Token mint address"
+    },
+    "sig": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "From the raw signal"
+    },
+    "source": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "From the raw signal"
+    },
+    "pass": {
+      "type": "boolean",
+      "description": "Approved"
+    },
+    "auto_buy": {
+      "type": "boolean",
+      "description": "Whether an approval is also an order. false: a person has to decide. Missing means true"
+    },
+    "score": {
+      "type": "integer",
+      "description": "Sum of the points of each check"
+    },
+    "blocked_by": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Codes of the checks that rejected it, empty if it passed. They are stable"
+    },
+    "flags": {
+      "type": "array",
+      "description": "Everything the analysis noticed",
+      "items": {
+        "type": "object",
+        "required": [
+          "code",
+          "severity",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable, match on this"
+          },
+          "severity": {
+            "enum": [
+              "info",
+              "warn",
+              "critical"
+            ],
+            "description": "critical rejects, warn costs points"
+          },
+          "message": {
+            "type": "string",
+            "description": "For people to read, can change"
+          }
+        }
+      }
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The messages of the flags"
+    },
+    "metrics": {
+      "type": "object",
+      "description": "What was measured. null or missing: it was not possible, or does not apply",
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Written by the creator: says nothing about the token"
+        },
+        "symbol": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Written by the creator"
+        },
+        "token_program": {
+          "type": "string",
+          "description": "Program that owns the mint"
+        },
+        "token_extensions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Token-2022 only"
+        },
+        "mint_authority": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Who can create more supply"
+        },
+        "freeze_authority": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Who can freeze holders"
+        },
+        "supply_raw": {
+          "type": "string",
+          "description": "Supply, in base units"
+        },
+        "decimals": {
+          "type": "integer",
+          "description": "Decimals of the token"
+        },
+        "top10_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Held by the 10 largest holders, pools left out, as a fraction (0.35 = 35%)"
+        },
+        "pool_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Held by pools and burned, as a fraction (0.35 = 35%)"
+        },
+        "creator": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Wallet that launched it (Pump.fun)"
+        },
+        "creator_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Supply still held by the creator, as a fraction (0.35 = 35%)"
+        },
+        "creator_tokens_24h": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Tokens of this creator seen in 24h, this one included"
+        },
+        "dev_wallet_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Supply held by DEV_WALLET_PUBKEY, as a fraction (0.35 = 35%)"
+        },
+        "price_usd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "What one token costs in the quote, fees and impact included"
+        },
+        "ultra_price_impact": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Price impact of the BUY, as a fraction (0.35 = 35%)"
+        },
+        "ultra_slippage_bps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Slippage of the quote"
+        },
+        "ultra_fees_sol": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Network fees of the quote, in SOL",
+          "properties": {
+            "signature": {
+              "type": "number"
+            },
+            "priority": {
+              "type": "number"
+            },
+            "rent": {
+              "type": "number"
+            },
+            "est_total_in_plus_fees": {
+              "type": "number"
+            }
+          }
+        },
+        "round_trip_loss": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Lost by buying and selling right away, as a fraction (0.35 = 35%)"
+        },
+        "liquidity_sol": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "SOL in the launch pool"
+        },
+        "lp_mint_guess": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "LP token of a Raydium pool"
+        },
+        "lp_locked_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "LP burned, as a fraction (0.35 = 35%)"
+        }
+      }
+    }
+  }
+}

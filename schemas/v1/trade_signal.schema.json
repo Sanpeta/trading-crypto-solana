@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Sanpeta/trading-crypto-solana/main/schemas/v1/trade_signal.schema.json",
+  "title": "Trade signal",
+  "description": "Stream trade_signal: an order for the executor. Publishing here trades. A message with only the mint, not in JSON, is a BUY.",
+  "type": "object",
+  "required": [
+    "action",
+    "mint"
+  ],
+  "properties": {
+    "action": {
+      "enum": [
+        "BUY",
+        "SELL"
+      ]
+    },
+    "mint": {
+      "type": "string",
+      "description": "Token mint address",
+      "pattern": "^[1-9A-HJ-NP-Za-km-z]{32,44}$"
+    },
+    "amount": {
+      "type": "string",
+      "description": "Tokens to sell, all of them or a part. Required for a SELL, ignored in a BUY, in base units. A string, because it can be larger than 2^53",
+      "pattern": "^[0-9]*$"
+    },
+    "reason": {
+      "type": "string",
+      "description": "Why. Copied to the fill. Known ones: take_profit, stop_loss, breakeven, trailing_stop, max_hold, manual"
+    },
+    "id": {
+      "type": "string",
+      "description": "One decision to sell. Repeat it in a retry: the executor never sells twice for the same id"
+    },
+    "dryRun": {
+      "type": "boolean",
+      "description": "SELL: whether the position is a paper one. Without it, the executor assumes its own mode"
+    },
+    "source": {
+      "type": "string",
+      "description": "Who sent it"
+    }
+  },
+  "if": {
+    "properties": {
+      "action": {
+        "const": "SELL"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "amount"
+    ],
+    "properties": {
+      "amount": {
+        "pattern": "^[0-9]*[1-9][0-9]*$"
+      }
+    }
+  }
+}

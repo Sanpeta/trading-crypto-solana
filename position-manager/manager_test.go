@@ -67,6 +67,7 @@ func (b *bench) tick(after time.Duration, usd float64) []Signal {
 		b.t.Fatal(err)
 	}
 	for _, m := range msgs {
+		fitsSchema(b.t, "trade_signal", m.Values["data"].(string))
 		var s Signal
 		if err := json.Unmarshal([]byte(m.Values["data"].(string)), &s); err != nil {
 			b.t.Fatal(err)

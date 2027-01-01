@@ -146,6 +146,8 @@ To inject a message by hand: `XADD <stream> '*' data '<json>'`. The executor dro
 
 ## 📨 Message contracts (Redis)
 
+Every stream has a [JSON Schema](schemas), and CI checks that the services follow it.
+
 <details open>
 <summary><b><code>trade_signal_raw</code></b> — scanner → risk-guard</summary>
 
@@ -403,28 +405,30 @@ git clone https://github.com/Sanpeta/trading-crypto-solana.git
 cd trading-crypto-solana
 ```
 
-### 2. Create your env files from the templates
+### 2. Set up and check
 
 ```bash
-make setup
+make setup     # creates the .env files, asks for your RPC URL and Jupiter key once, and puts them where they belong
+make doctor    # tests the keys, the RPC and the settings, and says what to fix
 ```
 
-(Without `make`: `cp .env.example .env` and `cp <service>/.env.example <service>/.env` for each service.)
+Everything else has sane defaults, and the executor starts in **`DRY_RUN=true`**, so no wallet is needed yet. The
+`.env` files are git-ignored and readable only by you — **never commit them**. `make setup` never changes a value that is
+already there, so it is safe to run again after an update.
 
-Fill in your RPC URLs and Jupiter API key. Everything else has sane defaults, and the executor starts in
-**`DRY_RUN=true`**, so no wallet is needed yet. These files are git-ignored — **never commit them**.
+(Without `make`: `scripts/setup.sh` and `scripts/doctor.sh`.)
 
 ### 3. Run
 
 Prebuilt multi-arch images (amd64 / arm64) are published to GHCR on every release, so nothing needs to compile:
 
 ```bash
-make pull up      # docker compose pull && docker compose up -d
+make pull up-dry  # paper trading, whatever solana-executor/.env says
 make logs
 ```
 
 Prefer building from source? `docker compose up -d --build`. To pin a release: `TAG=0.2.0 docker compose up -d`.
-`make up-dry` forces the executor into paper trading whatever its `.env` says. Run `make` to list every command.
+`make up` follows `DRY_RUN` in `solana-executor/.env`. Run `make` to list every command.
 
 ### 4. Watch what is happening
 
@@ -639,7 +643,8 @@ Tables: `tokens`, `decisions`, `price_checks`, `trades`, `trade_errors`, `price_
 
 | Command | What it does |
 |---|---|
-| `make setup` | Create every `.env` from its template (never overwrites) |
+| `make setup` | Create every `.env` and ask for your keys once (never overwrites) |
+| `make doctor` | Check keys, RPC, Jupiter, Telegram and settings before starting |
 | `make pull up` | Pull prebuilt images and start everything |
 | `make up-dry` | Start with the executor forced into `DRY_RUN` |
 | `make logs` / `make ps` / `make down` | Follow logs / status / stop |
@@ -742,6 +747,7 @@ Want to help? Pick a `good first issue` and comment that you are on it 🙌
 │   ├── main.go
 │   └── .env.example
 ├── recorder/                   # 🐹 permanent record in Postgres + reports
+├── schemas/                    # 📐 JSON Schema of every message, with examples
 ├── notifier/                   # 🐹 Telegram alerts, commands and orders
 ├── dashboard/                  # 🐹 read-only live web UI (SSE)
 │   ├── main.go

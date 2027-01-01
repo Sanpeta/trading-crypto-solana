@@ -84,7 +84,7 @@ func TestRentComesBackAfterSelling(t *testing.T) {
 			cfg := fakeUltra(t, wallet)
 			cfg.ReclaimRent = c.reclaim
 			node := &fakeRPC{slot: 200, status: always(c.status), accounts: tokenAccount(solana.NewWallet().PublicKey(), solana.Token2022ProgramID, 0)}
-			bus := &Bus{streams: &memBus{out: map[string][]string{}}, fillsCh: "fills", errorsCh: "errors"}
+			bus := &Bus{streams: &memBus{out: map[string][]string{}, t: t}, fillsCh: "fills", errorsCh: "errors"}
 			executeUltraTrade(node.start(t), wallet, cfg, NewUltraClient(cfg), bus, noLimits(), Signal{Action: c.action, Mint: testMint, Amount: "500"})
 			sent := func() int {
 				node.mu.Lock()

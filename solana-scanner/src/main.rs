@@ -96,6 +96,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Err("the WebSocket connection to the RPC was closed".into())
 }
 
+/// What goes to trade_signal_raw, see schemas/v1.
+#[derive(serde::Serialize)]
+struct RawSignalMsg {
+    mint: String,
+    sig: String,
+    source: String,
+    ts: i64,
+}
+
 async fn process_new_pool(
     source: Source,
     rpc: &RpcClient,
@@ -124,13 +133,6 @@ async fn process_new_pool(
     };
     info!("🔥 [{}] NEW TOKEN: {token}", source.name());
 
-    #[derive(serde::Serialize)]
-    struct RawSignalMsg {
-        mint: String,
-        sig: String,
-        source: String,
-        ts: i64,
-    }
     let payload = serde_json::to_string(&RawSignalMsg {
         mint: token,
         sig: sig_str,
@@ -175,6 +177,18 @@ fn scrub_secrets(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_fit_the_schema() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../schemas/v1/trade_signal_raw.schema.json")).unwrap();
+        let message = RawSignalMsg { mint: "m".into(), sig: "s".into(), source: "pumpswap_create_pool".into(), ts: 1 };
+        let fields = serde_json::to_value(&message).unwrap();
+        for name in fields.as_object().unwrap().keys() {
+            assert!(schema["properties"].get(name).is_some(), "{name} is not in the schema");
+        }
+        assert!(schema["required"].as_array().unwrap().iter().all(|name| fields.get(name.as_str().unwrap()).is_some()));
+    }
 
     #[test]
     fn secrets_are_scrubbed_from_logs() {

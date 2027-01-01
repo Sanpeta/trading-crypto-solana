@@ -1,0 +1,8 @@
+{
+  "action": "SELL",
+  "mint": "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+  "stage": "execute",
+  "status": "unknown",
+  "error": "Ultra HTTP 502:  (no answer from the RPC)",
+  "ts": 1767225601
+}

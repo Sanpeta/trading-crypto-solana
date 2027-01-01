@@ -8,15 +8,16 @@ DAYS       := 7
 PORT       := $(or $(DASHBOARD_PORT),8080)
 
 .DEFAULT_GOAL := help
-.PHONY: help setup pull up up-dry build down logs ps dashboard demo demo-clean watch-decisions watch-trades positions pause resume limits limits-reset report psql lint test
+.PHONY: help setup doctor pull up up-dry build down logs ps dashboard demo demo-clean watch-decisions watch-trades positions pause resume limits limits-reset report psql lint test
 
 help: ## List available targets
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
-setup: ## Create every .env from its .env.example (never overwrites)
-	@test -f .env || cp .env.example .env
-	@for s in $(SERVICES); do test -f $$s/.env || { cp $$s/.env.example $$s/.env; echo "created $$s/.env"; }; done
-	@echo "→ fill in your RPC URLs and Jupiter API key, then: make pull up"
+setup: ## Create every .env and ask for your keys once (never overwrites)
+	@scripts/setup.sh
+
+doctor: ## Check keys, RPC, Jupiter, Telegram and settings before starting
+	@scripts/doctor.sh
 
 pull: ## Pull the prebuilt images from GHCR
 	docker compose pull

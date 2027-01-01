@@ -288,7 +288,7 @@ func TestTradesFromOlderVersionsClose(t *testing.T) {
 
 func TestADecisionToSellRunsOnce(t *testing.T) {
 	cfg := fakeUltra(t, solana.NewWallet())
-	mem := &memBus{out: map[string][]string{}}
+	mem := &memBus{out: map[string][]string{}, t: t}
 	bus := &Bus{streams: mem, fillsCh: "fills", errorsCh: "errors"}
 	store := &memGuardStore{}
 	guard := NewGuard(Limits{}, true, store)
@@ -340,7 +340,7 @@ func TestPaperAndLivePositionsDontMix(t *testing.T) {
 		if !c.live {
 			wallet = nil
 		}
-		mem := &memBus{out: map[string][]string{}}
+		mem := &memBus{out: map[string][]string{}, t: t}
 		store := &memGuardStore{trades: map[string]Trade{"x": {Mint: testMint, Cost: 1, BoughtAt: time.Now().Unix()}}}
 		executeUltraTrade(chain, wallet, cfg, NewUltraClient(cfg), &Bus{streams: mem, fillsCh: "fills", errorsCh: "errors"},
 			NewGuard(Limits{}, !c.live, store), Signal{Action: "SELL", Mint: testMint, Amount: "500", ID: "id", DryRun: c.paper})
@@ -468,7 +468,7 @@ func TestTradeOutcomesInTheLedger(t *testing.T) {
 			cfg.JupBase, cfg.MaxSellPriceImpact = srv.URL, 1
 
 			store := &memGuardStore{paused: c.paused}
-			mem := &memBus{out: map[string][]string{}}
+			mem := &memBus{out: map[string][]string{}, t: t}
 			chain := (&fakeRPC{slot: 200, status: always(c.chain)}).start(t)
 			executeUltraTrade(chain, wallet, cfg, NewUltraClient(cfg), &Bus{streams: mem, fillsCh: "fills", errorsCh: "errors"},
 				NewGuard(Limits{MaxOpenPositions: 5}, false, store), Signal{Action: c.action, Mint: testMint, Amount: "500"})

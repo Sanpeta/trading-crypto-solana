@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Sanpeta/trading-crypto-solana/main/schemas/v1/trade_fills.schema.json",
+  "title": "Fill",
+  "description": "Stream trade_fills: a trade that happened, or was simulated.",
+  "type": "object",
+  "required": [
+    "action",
+    "mint",
+    "inAmount",
+    "outAmount",
+    "inUsdValue",
+    "outUsdValue",
+    "signature",
+    "ts"
+  ],
+  "properties": {
+    "action": {
+      "enum": [
+        "BUY",
+        "SELL"
+      ]
+    },
+    "mint": {
+      "type": "string",
+      "description": "Token mint address",
+      "pattern": "^[1-9A-HJ-NP-Za-km-z]{32,44}$"
+    },
+    "inAmount": {
+      "type": "string",
+      "description": "What was paid: SOL in a BUY, the token in a SELL, in base units. A string, because it can be larger than 2^53",
+      "pattern": "^[0-9]*$"
+    },
+    "outAmount": {
+      "type": "string",
+      "description": "What was received: the token in a BUY, SOL in a SELL, in base units. A string, because it can be larger than 2^53",
+      "pattern": "^[0-9]*$"
+    },
+    "inUsdValue": {
+      "type": "number",
+      "description": "Value of what was paid, in USD"
+    },
+    "outUsdValue": {
+      "type": "number",
+      "description": "Value of what was received, in USD"
+    },
+    "signature": {
+      "type": "string",
+      "description": "Transaction, or DRYRUN-… in a simulated trade"
+    },
+    "ts": {
+      "type": "integer",
+      "description": "Unix time, in seconds"
+    },
+    "dryRun": {
+      "type": "boolean",
+      "description": "Simulated. Missing means false"
+    },
+    "reason": {
+      "type": "string",
+      "description": "From the signal"
+    },
+    "unconfirmed": {
+      "type": "boolean",
+      "description": "Jupiter reported success, but the chain could not be checked in time. Missing means false"
+    }
+  }
+}
