@@ -277,10 +277,27 @@ func TestPartialSales(t *testing.T) {
 	g.Sold(ctx, "unknown", 1, 1) // must not panic
 }
 
-// Trades written by 0.2.0 have no token amount: any sale closes them.
-func TestTradesFromOlderVersionsClose(t *testing.T) {
-	store := &memGuardStore{trades: map[string]Trade{"x": {Mint: "A", BoughtAt: ago(time.Hour), Cost: 100}}}
-	testGuard(Limits{}, store).Sold(context.Background(), "A", 500, 90)
+// Trades written by 0.2.0 have no token amount. The position still has it, and
+// without that a partial sale would look like a big loss.
+func TestTradesFromOlderVersions(t *testing.T) {
+	ctx := context.Background()
+	trades := func() map[string]Trade { return map[string]Trade{"x": {Mint: "A", BoughtAt: ago(time.Hour), Cost: 100}} }
+
+	store := &memGuardStore{trades: trades(), positions: []OpenPosition{{Mint: "A", DryRun: true, Amount: 7}, {Mint: "A", Amount: 1000}}}
+	g := testGuard(Limits{}, store)
+	g.Sold(ctx, "A", 500, 49)
+	if tr := store.trades["x"]; tr.ClosedAt != 0 || tr.Proceeds != 49 || tr.Tokens != 1000 || tr.Sold != 500 {
+		t.Fatalf("half sold: %+v", tr)
+	}
+	store.positions = []OpenPosition{{Mint: "A", Amount: 500}} // must not be counted again
+	g.Sold(ctx, "A", 500, 50)
+	if tr := store.trades["x"]; tr.ClosedAt == 0 || tr.Proceeds != 99 || tr.Tokens != 1000 {
+		t.Fatalf("all sold: %+v", tr)
+	}
+
+	// nobody knows the amount: any sale closes it
+	store = &memGuardStore{trades: trades()}
+	testGuard(Limits{}, store).Sold(ctx, "A", 500, 90)
 	if tr := store.trades["x"]; tr.ClosedAt == 0 || tr.Proceeds != 90 {
 		t.Fatalf("got %+v", tr)
 	}

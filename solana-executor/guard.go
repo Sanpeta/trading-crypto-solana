@@ -100,7 +100,8 @@ type OpenPosition struct {
 	EntryUsd float64
 	EntryTs  int64
 	LastUsd  float64
-	LastTs   int64 // 0 = never priced
+	LastTs   int64  // 0 = never priced
+	Amount   uint64 // tokens held, in base units (0 = unknown)
 }
 
 // guardStore is the state behind the guard. Any error rejects the BUY.
@@ -333,6 +334,11 @@ func (g *Guard) Sold(ctx context.Context, mint string, tokens, proceeds uint64) 
 		return
 	}
 	t := trades[latest]
+	if t.Tokens == 0 && tokens > 0 {
+		// Bought by 0.2.0 or older, which didn't keep the amount. This sale isn't
+		// published yet, so position-manager still has what was held before it.
+		t.Tokens = g.held(ctx, mint)
+	}
 	t.Proceeds += proceeds
 	t.Sold += tokens
 	over := tokens == 0 || t.Tokens == 0 || float64(t.Sold) >= float64(t.Tokens)*allSold
@@ -348,6 +354,20 @@ func (g *Guard) Sold(ctx context.Context, mint string, tokens, proceeds uint64) 
 			log.Printf("⚠️ limits: sale of %s not recorded: %v", mint, err)
 		}
 	}
+}
+
+// held is how many tokens of a mint position-manager has, 0 if unknown.
+func (g *Guard) held(ctx context.Context, mint string) uint64 {
+	positions, err := g.store.Positions(ctx)
+	if err != nil {
+		return 0
+	}
+	for _, p := range positions {
+		if p.Mint == mint && p.DryRun == g.dryRun {
+			return p.Amount
+		}
+	}
+	return 0
 }
 
 // AlreadySold reports whether this decision to sell was already carried out.
@@ -467,6 +487,7 @@ func (s *redisGuardStore) Positions(ctx context.Context) ([]OpenPosition, error)
 		p.EntryTs, _ = strconv.ParseInt(h["entryTs"], 10, 64)
 		p.LastUsd, _ = strconv.ParseFloat(h["lastUsd"], 64)
 		p.LastTs, _ = strconv.ParseInt(h["lastTs"], 10, 64)
+		p.Amount, _ = strconv.ParseUint(h["amount"], 10, 64)
 		out = append(out, p)
 	}
 	return out, nil
