@@ -7,6 +7,10 @@ REDIS_CLI  := scripts/redis-cli.sh
 DAYS       := 7
 PORT       := $(or $(DASHBOARD_PORT),8080)
 
+# Docker compose only recreates a service when its settings change. This makes
+# editing a profile count as a change.
+export PROFILES_SUM := $(shell cat profiles/*.conf 2>/dev/null | cksum | cut -d' ' -f1)
+
 .DEFAULT_GOAL := help
 .PHONY: help setup doctor profile pull up up-dry build down logs ps dashboard demo demo-clean watch-decisions watch-trades positions pause resume limits limits-reset report psql lint test
 

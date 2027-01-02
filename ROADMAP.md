@@ -54,7 +54,7 @@ An **open-core, self-custodial** trading platform for Solana memecoins:
   - liquidity depth, pool age, metadata and clone detection.
 
 ### v0.4 — Strategies & measurement
-- **`strategy-engine`:** YAML profiles (`conservative`, `moderate`, `aggressive`), each with `auto_buy` / `alert_only` / `ignore` and its own sizing rules.
+- **Profiles** (`conservative`, `moderate`, `aggressive`, or your own): what to buy, how much and when to sell, in one file. Done, without the extra service that was planned. Still to come: sizing by balance or score, and several profiles at once.
 - **Strategies:** sniper, graduation, copy-trade.
 - **Executor v2:** adaptive fees, Jito, re-quote retries, partial sells.
 - **Exits v2:** laddered TP, breakeven stop, emergency exit on new critical flags.

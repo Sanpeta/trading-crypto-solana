@@ -54,6 +54,7 @@ services:
     environment:
       PROFILE: ${PROFILE:-}
       PROFILES_DIR: /profiles
+      PROFILES_SUM: ${PROFILES_SUM:-}
       REDIS_ADDR: redis://redis:6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
 
@@ -79,6 +80,7 @@ services:
     environment:
       PROFILE: ${PROFILE:-}
       PROFILES_DIR: /profiles
+      PROFILES_SUM: ${PROFILES_SUM:-}
       REDIS_ADDR: redis:6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
 
@@ -103,6 +105,7 @@ services:
     environment:
       PROFILE: ${PROFILE:-}
       PROFILES_DIR: /profiles
+      PROFILES_SUM: ${PROFILES_SUM:-}
       REDIS_ADDR: redis://redis:6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       TRADE_FILLS_CHANNEL: trade_fills
