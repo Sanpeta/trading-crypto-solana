@@ -40,6 +40,7 @@ Detect new pools in real time → run on-chain risk checks → execute through J
 - [Message contracts (Redis)](#-message-contracts-redis)
 - [Risk engine](#-risk-engine)
 - [Exit strategy](#-exit-strategy)
+- [Profiles](#-profiles)
 - [Telegram](#-telegram)
 - [Quick start](#-quick-start)
 - [Paper trading (DRY_RUN)](#-paper-trading-dry_run)
@@ -75,6 +76,7 @@ Most Solana trading bots are either closed-source, paid Telegram bots that hold 
 | 📝 **Auditable decisions** | Every decision (score + reasons + metrics) published to `trade_decisions` |
 | 🚀 **Execution via Jupiter Ultra** | `/order` → local signing → `/execute` (MEV protection, auto slippage & priority fees) |
 | 🧪 **Paper trading** | `DRY_RUN=true` (the default in the templates): real quotes, simulated fills, **nothing is signed** |
+| 🎛 **Profiles** | `conservative`, `moderate`, `aggressive` or your own: one setting changes what it buys, how much and when it sells |
 | 📈 **Position management** | Take profit (all at once or in steps), stop loss, breakeven and trailing stops, max hold time |
 | 📊 **Live dashboard** | Read-only web UI at `localhost:8080`: open positions with live PnL, every risk decision and trade, streamed over SSE |
 | 💬 **Telegram** | Alerts for every trade, buttons to buy and sell, and commands like `/pause`. Only the people you list can give orders |
@@ -186,7 +188,8 @@ A plain string containing only the mint is also accepted.
   "signature": "<TX_SIGNATURE>",
   "ts": 1767225601,
   "dryRun": false,
-  "reason": "take_profit"
+  "reason": "take_profit",
+  "profile": "moderate"
 }
 ```
 </details>
@@ -226,6 +229,7 @@ and without a fill they would sit there with no stop loss.
   "source": "pumpswap_create_pool",
   "pass": false,
   "auto_buy": true,
+  "profile": "moderate",
   "score": -32,
   "blocked_by": ["top10"],
   "flags": [{ "code": "top10", "severity": "critical", "message": "Top 10 holders have 62.10% > 35.00%" }],
@@ -315,7 +319,7 @@ A mint is **approved** when there is **no hard fail** and the **score ≥ 0**. A
 ### Is it making money?
 
 `make report` (or `make report DAYS=30`) starts with how the trades went, paper and live apart, in total and split by
-exit reason and by source. `docker exec recorder recorder report -json` gives the same to other programs.
+profile, exit reason and source. `docker exec recorder recorder report -json` gives the same to other programs.
 
 | Number | Meaning |
 |---|---|
@@ -361,6 +365,44 @@ After a partial sale, `entry_usd` is the cost of what is left, so `pnl` keeps it
 
 A SELL that fails is sent again after 2, 4, 8… seconds, up to `SELL_RETRY_SECONDS`. One whose result is unknown waits
 the full time. Each decision to sell has an id, and the executor never carries out the same one twice.
+
+## 🎛 Profiles
+
+A profile decides how the whole bot trades: what it buys, how much is at stake, and when it sells.
+
+```bash
+make profile                  # the ones there are, and the one in use
+make profile NAME=moderate    # choose it
+make up-dry                   # apply it
+```
+
+| | `conservative` | `moderate` | `aggressive` |
+|---|---|---|---|
+| Each trade | 0.01 SOL | 0.02 SOL | 0.05 SOL |
+| Pool must hold | 50 SOL | 20 SOL | 10 SOL |
+| Top 10 holders / creator, at most | 25% / 1% | 35% / 3% | 50% / 5% |
+| Open at once | 2 | 3 | 5 |
+| Stops buying after losing, in 24h | 0.02 SOL | 0.05 SOL | 0.1 SOL |
+| Stop loss | −8% | −12% | −25% |
+| Takes profit at | +15%, +30% | +25%, +60%, rest rides | +50%, +150%, rest rides |
+| Holds for, at most | 5 min | 15 min | 1 h |
+
+**These are starting points, not proven strategies.** Run one in paper trading for a while and look at `make report`,
+which splits the results by profile.
+
+**Your own:** copy one to `profiles/mine.conf`, change it, and `make profile NAME=mine`. Git ignores it. The settings have
+the same names as in the [configuration reference](#️-configuration-reference), and the ones you leave out come from the
+`.env` files. After changing it, `make up-dry` (or `make up`) applies it. `make profile NAME=none` goes back to using only
+the `.env` files.
+
+Good to know:
+
+- What is already open keeps the exit rules it was bought with.
+- **Profiles from other people can't take your money.** A profile may only set the 20 settings listed in
+  [`scripts/env.sh`](scripts/env.sh), and never keys, wallets, addresses or `DRY_RUN`. The services refuse to start with one
+  that tries. It can still be a bad strategy.
+- The limits in `solana-executor/.env` are the ceiling: a profile can make them stricter, never looser. By default they
+  are the ones of `aggressive`.
 
 ## 💬 Telegram
 
@@ -482,7 +524,11 @@ When you have watched the bot long enough: create a **dedicated hot wallet**, pu
 ## ⚙️ Configuration reference
 
 Every service reads environment variables (from its own `.env` locally, or via `env_file` in docker compose).
-Full annotated templates live in each `*/.env.example`. Fractions are decimals: `0.25` = 25%.
+Full annotated templates live in each `*/.env.example`. Fractions are decimals: `0.25` = 25%. If you use a
+[profile](#-profiles), its settings win over these. A value that makes no sense stops the service with an explanation.
+
+`PROFILE` goes in the root `.env`. Outside docker compose, set it for risk-guard, solana-executor and position-manager;
+`PROFILES_DIR` (default `../profiles`) says where the files are.
 
 <details>
 <summary><b>solana-scanner</b></summary>
@@ -644,6 +690,7 @@ Tables: `tokens`, `decisions`, `price_checks`, `trades`, `trade_errors`, `price_
 | Command | What it does |
 |---|---|
 | `make setup` | Create every `.env` and ask for your keys once (never overwrites) |
+| `make profile` | List the trading profiles, or choose one (`NAME=moderate`, `NAME=none`) |
 | `make doctor` | Check keys, RPC, Jupiter, Telegram and settings before starting |
 | `make pull up` | Pull prebuilt images and start everything |
 | `make up-dry` | Start with the executor forced into `DRY_RUN` |
@@ -718,8 +765,7 @@ Being honest about the current state helps contributors pick what to work on:
 ## 🗺 Roadmap
 
 The plan from here: a self-custodial, open-core platform with more launch sources (Pump.fun, PumpSwap,
-Meteora), a full Token Intel report, YAML strategy profiles, measured paper trading, Telegram alerts with
-one-tap actions, a web app, and SDKs for strategy plugins.
+Meteora), a full Token Intel report, a backtester to compare profiles on the same tokens, a web app, and SDKs for strategy plugins.
 
 **→ Full plan in [ROADMAP.md](ROADMAP.md)**, tracked as [milestones](https://github.com/Sanpeta/trading-crypto-solana/milestones).
 Want to help? Pick a `good first issue` and comment that you are on it 🙌
@@ -746,6 +792,7 @@ Want to help? Pick a `good first issue` and comment that you are on it 🙌
 ├── position-manager/           # 🐹 TP/SL/trailing/max-hold
 │   ├── main.go
 │   └── .env.example
+├── profiles/                   # 🎛 how to trade: three to choose from, and your own
 ├── recorder/                   # 🐹 permanent record in Postgres + reports
 ├── schemas/                    # 📐 JSON Schema of every message, with examples
 ├── notifier/                   # 🐹 Telegram alerts, commands and orders

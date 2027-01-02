@@ -139,7 +139,7 @@ Um token que não pôde ser lido depois de várias tentativas é rejeitado com `
 ### Está dando dinheiro?
 
 O `make report` (ou `make report DAYS=30`) começa pelo resultado das operações, com simuladas e reais separadas, no
-total e por motivo de saída e fonte: quanto rendeu, quantas ganharam, média, mediana, melhor e pior, a maior queda do
+total e por perfil, motivo de saída e fonte: quanto rendeu, quantas ganharam, média, mediana, melhor e pior, a maior queda do
 acumulado e o tempo médio de cada posição.
 
 Posições ainda abertas, ou vendidas só em parte, aparecem na contagem mas não têm resultado. As cotações já incluem
@@ -174,6 +174,39 @@ outra regra vender. As partes são do total comprado.
 
 Uma venda que falha é reenviada depois de 2, 4, 8… segundos, até `SELL_RETRY_SECONDS`. Cada decisão de venda tem um id,
 e o executor nunca executa a mesma duas vezes.
+
+## 🎛 Perfis
+
+Um perfil decide como o bot inteiro opera: o que compra, quanto arrisca e quando vende.
+
+```bash
+make profile                  # quais existem e qual está em uso
+make profile NAME=moderate    # escolhe
+make up-dry                   # aplica
+```
+
+| | `conservative` | `moderate` | `aggressive` |
+|---|---|---|---|
+| Cada compra | 0,01 SOL | 0,02 SOL | 0,05 SOL |
+| O pool precisa ter | 50 SOL | 20 SOL | 10 SOL |
+| Top 10 holders / criador, no máximo | 25% / 1% | 35% / 3% | 50% / 5% |
+| Abertas ao mesmo tempo | 2 | 3 | 5 |
+| Para de comprar depois de perder, em 24h | 0,02 SOL | 0,05 SOL | 0,1 SOL |
+| Stop loss | −8% | −12% | −25% |
+| Realiza lucro em | +15%, +30% | +25%, +60%, o resto segue | +50%, +150%, o resto segue |
+| Segura por, no máximo | 5 min | 15 min | 1 h |
+
+**São pontos de partida, não estratégias comprovadas.** Rode um em simulação por um tempo e veja o `make report`, que
+separa o resultado por perfil.
+
+**O seu:** copie um para `profiles/mine.conf`, mude e rode `make profile NAME=mine`. O git ignora esse arquivo. O que você
+deixar de fora vem dos `.env`. `make profile NAME=none` volta a usar só os `.env`.
+
+- O que já está aberto mantém as regras de saída com que foi comprado.
+- **Um perfil de outra pessoa não consegue tirar o seu dinheiro.** Ele só pode mudar os 20 ajustes listados em
+  [`scripts/env.sh`](scripts/env.sh), nunca chaves, carteiras, endereços ou `DRY_RUN`. Os serviços se recusam a iniciar com
+  um que tente. Ainda pode ser uma estratégia ruim.
+- Os limites do `solana-executor/.env` são o teto: um perfil pode apertar, nunca afrouxar.
 
 ## 💬 Telegram
 
@@ -292,9 +325,8 @@ não entram na conta. Rode um único executor por carteira.
 
 ## 🗺 Roadmap
 
-Próximos passos: plataforma open-core e self-custodial, com mais fontes de lançamento (Pump.fun, PumpSwap,
-Meteora), relatório Token Intel completo, perfis de estratégia em YAML, paper trading medido, alertas no
-Telegram com ações em um toque, web app e SDKs para plugins de estratégia.
+Próximos passos: mais fontes de lançamento (curva da Pump.fun, Raydium CPMM, Meteora), um backtester para comparar perfis
+nos mesmos tokens, relatório Token Intel completo, web app e SDKs para plugins de estratégia.
 
 **→ Plano completo no [ROADMAP.md](ROADMAP.md)**, acompanhado pelos [milestones](https://github.com/Sanpeta/trading-crypto-solana/milestones).
 

@@ -40,27 +40,64 @@ type Limits struct {
 
 // loadLimits reads the limits. They are on by default, and an invalid value is
 // an error: a typo must not silently remove a limit.
-func loadLimits(inputMint string) (Limits, error) {
-	open, err := strconv.ParseUint(envOr("MAX_OPEN_POSITIONS", "5"), 10, 31)
+//
+// The limits in .env are the ceiling: a profile can lower them, never raise
+// them. That way no profile, however it was written, risks more than you set.
+func loadLimits(inputMint string, profile Profile) (Limits, error) {
+	limits, err := parseLimits(envOr)
+	if err != nil {
+		return Limits{}, err
+	}
+	wanted, err := parseLimits(func(key, _ string) string {
+		if v := profile.values[key]; v != "" {
+			return v
+		}
+		return "0"
+	})
+	if err != nil {
+		return Limits{}, fmt.Errorf("profile %s: %w", profile.Name, err)
+	}
+	limits = limits.tighten(wanted)
+	spend, loss := limits.MaxDailySpend, limits.MaxDailyLoss
+	if inputMint != wsolMint && (spend > 0 || loss > 0) {
+		return Limits{}, fmt.Errorf("MAX_DAILY_SPEND_SOL and MAX_DAILY_LOSS_SOL only work with INPUT_MINT=%s; set both to 0 to trade with another token", wsolMint)
+	}
+	return limits, nil
+}
+
+// tighten takes the stricter of each limit. Zero is no limit.
+func (l Limits) tighten(other Limits) Limits {
+	stricter := func(a, b uint64) uint64 {
+		if a == 0 || (b != 0 && b < a) {
+			return b
+		}
+		return a
+	}
+	return Limits{
+		MaxOpenPositions: int(stricter(uint64(l.MaxOpenPositions), uint64(other.MaxOpenPositions))),
+		MaxDailySpend:    stricter(l.MaxDailySpend, other.MaxDailySpend),
+		MaxDailyLoss:     stricter(l.MaxDailyLoss, other.MaxDailyLoss),
+	}
+}
+
+func parseLimits(get func(key, def string) string) (Limits, error) {
+	open, err := strconv.ParseUint(get("MAX_OPEN_POSITIONS", "5"), 10, 31)
 	if err != nil {
 		return Limits{}, fmt.Errorf("invalid MAX_OPEN_POSITIONS (a whole number, 0 or more): %w", err)
 	}
-	spend, err := parseSol("MAX_DAILY_SPEND_SOL", "1")
+	spend, err := parseSol("MAX_DAILY_SPEND_SOL", get("MAX_DAILY_SPEND_SOL", "1"))
 	if err != nil {
 		return Limits{}, err
 	}
-	loss, err := parseSol("MAX_DAILY_LOSS_SOL", "0.1")
+	loss, err := parseSol("MAX_DAILY_LOSS_SOL", get("MAX_DAILY_LOSS_SOL", "0.1"))
 	if err != nil {
 		return Limits{}, err
-	}
-	if inputMint != wsolMint && (spend > 0 || loss > 0) {
-		return Limits{}, fmt.Errorf("MAX_DAILY_SPEND_SOL and MAX_DAILY_LOSS_SOL only work with INPUT_MINT=%s; set both to 0 to trade with another token", wsolMint)
 	}
 	return Limits{MaxOpenPositions: int(open), MaxDailySpend: spend, MaxDailyLoss: loss}, nil
 }
 
-func parseSol(key, def string) (uint64, error) {
-	v, err := strconv.ParseFloat(envOr(key, def), 64)
+func parseSol(key, value string) (uint64, error) {
+	v, err := strconv.ParseFloat(value, 64)
 	if err != nil || math.IsNaN(v) || v < 0 || v > 1e9 {
 		return 0, fmt.Errorf("invalid %s (a number, 0 or more)", key)
 	}

@@ -301,7 +301,10 @@ func pollPositions(ctx context.Context, rdb *redis.Client, hub *Hub, every time.
 			hub.SetPositions(ps)
 		}
 		if n, err := rdb.Exists(ctx, "control:paused").Result(); err == nil {
-			data, _ := json.Marshal(map[string]bool{"paused": n > 0})
+			// both are kept alive by the executor, and gone when it stops
+			mode, _ := rdb.Get(ctx, "executor:mode").Result()
+			profile, _ := rdb.Get(ctx, "executor:profile").Result()
+			data, _ := json.Marshal(map[string]any{"paused": n > 0, "mode": mode, "profile": profile})
 			hub.broadcast(Event{Type: "status", Ts: time.Now().UnixMilli(), Data: data})
 		}
 		select {

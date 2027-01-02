@@ -60,9 +60,9 @@ func TestTradingReport(t *testing.T) {
 	}
 	for i, f := range []string{
 		// 0.1 SOL for 5 USD: SOL is at 50. Sold in two parts for 7.
-		`{"action":"BUY","mint":"A","inAmount":"100000000","outAmount":"1000","inUsdValue":5,"dryRun":true}`,
+		`{"action":"BUY","mint":"A","inAmount":"100000000","outAmount":"1000","inUsdValue":5,"dryRun":true,"profile":"moderate"}`,
 		`{"action":"SELL","mint":"A","inAmount":"500","outUsdValue":4,"dryRun":true,"reason":"take_profit"}`,
-		`{"action":"SELL","mint":"A","inAmount":"500","outUsdValue":3,"dryRun":true,"reason":"trailing_stop"}`,
+		`{"action":"SELL","mint":"A","inAmount":"500","outUsdValue":3,"dryRun":true,"reason":"trailing_stop","profile":"aggressive"}`, // changed meanwhile
 		`{"action":"BUY","mint":"B","inAmount":"100000000","outAmount":"1000","inUsdValue":5,"dryRun":true}`,
 		`{"action":"SELL","mint":"B","inAmount":"1000","outUsdValue":4,"dryRun":true,"reason":"stop_loss"}`,
 		`{"action":"BUY","mint":"C","inAmount":"100000000","outAmount":"1000","inUsdValue":5,"dryRun":true}`,
@@ -83,6 +83,7 @@ func TestTradingReport(t *testing.T) {
 	for _, want := range []string{
 		"PAPER (simulated): 2 closed, 1 open result +0.80 USD, costs included (0.20) won 50% per trade mean +8.0%, median +8.0%, best +38.0%, worst -22.0%",
 		"held for 1m30s on average",
+		"moderate 1* 100% +1.90 USD +38.0%", "no profile 1* 0% -1.10 USD -22.0%",
 		"trailing_stop 1* 100% +1.90 USD +38.0%",
 		"pumpswap_create_pool 1* 100%", "unknown 1* 0%",
 		"LIVE (real money): 1 closed, 0 open result -4.10 USD",
@@ -99,6 +100,12 @@ func TestTradingReport(t *testing.T) {
 	var got struct{ Paper, Live Results }
 	if err := json.Unmarshal([]byte(out.String()), &got); err != nil {
 		t.Fatal(err)
+	}
+	if len(got.Paper.ByProfile) != 2 || !near(got.Paper.ByProfile["moderate"].PnlUsd, 1.9) {
+		t.Errorf("by profile: %+v", got.Paper.ByProfile)
+	}
+	if strings.Contains(out.String(), "aggressive") {
+		t.Error("a position belongs to the profile it was bought under")
 	}
 	if got.Paper.Positions != 2 || got.Paper.Open != 1 || !near(got.Paper.ByReason["stop_loss"].PnlUsd, -1.1) || !near(got.Live.PnlUsd, -4.1) {
 		t.Errorf("got %+v", got)

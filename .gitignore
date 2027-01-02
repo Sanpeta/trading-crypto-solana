@@ -10,6 +10,12 @@
 **/*keypair*.json
 **/wallet*.json
 
+# --- Your own trading profiles ---
+profiles/*.conf
+!profiles/conservative.conf
+!profiles/moderate.conf
+!profiles/aggressive.conf
+
 # --- Rust / Cargo ---
 **/target/
 **/*.rs.bk

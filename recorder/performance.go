@@ -22,6 +22,7 @@ type ClosedPosition struct {
 	Mint     string
 	Source   string // where the scanner found the token
 	Reason   string // of the last sale
+	Profile  string // it was bought under, "no profile" for none
 	Opened   time.Time
 	Closed   time.Time
 	EntryUsd float64
@@ -90,6 +91,8 @@ type Results struct {
 	Open     int                    `json:"open"` // not sold yet, or only in part
 	ByReason map[string]Performance `json:"byReason"`
 	BySource map[string]Performance `json:"bySource"`
+	// ByProfile groups by the profile each position was bought under.
+	ByProfile map[string]Performance `json:"byProfile"`
 }
 
 // Results reads the positions closed since a moment.
@@ -101,7 +104,7 @@ func (s *Store) Results(ctx context.Context, since time.Time, dryRun bool, costs
 	}
 	// BUYs are paid in SOL, so what was paid in both tells the price of SOL.
 	rows, err := s.db.Query(ctx, `
-		SELECT p.mint, coalesce(d.source, 'unknown'), coalesce(p.reason, 'unknown'), p.opened_at, p.closed_at, p.entry_usd, p.pnl_usd,
+		SELECT p.mint, coalesce(d.source, 'unknown'), coalesce(p.reason, 'unknown'), coalesce(p.profile, 'no profile'), p.opened_at, p.closed_at, p.entry_usd, p.pnl_usd,
 		       coalesce((p.entry_usd / nullif(t.in_amount, 0) * 1e9)::float8, 0)
 		FROM positions p
 		JOIN trades t ON t.stream_id = p.stream_id
@@ -113,15 +116,16 @@ func (s *Store) Results(ctx context.Context, since time.Time, dryRun bool, costs
 	}
 	defer rows.Close()
 	var all []ClosedPosition
-	reasons, sources := map[string][]ClosedPosition{}, map[string][]ClosedPosition{}
+	reasons, sources, profiles := map[string][]ClosedPosition{}, map[string][]ClosedPosition{}, map[string][]ClosedPosition{}
 	for rows.Next() {
 		var c ClosedPosition
-		if err := rows.Scan(&c.Mint, &c.Source, &c.Reason, &c.Opened, &c.Closed, &c.EntryUsd, &c.PnlUsd, &c.SolUsd); err != nil {
+		if err := rows.Scan(&c.Mint, &c.Source, &c.Reason, &c.Profile, &c.Opened, &c.Closed, &c.EntryUsd, &c.PnlUsd, &c.SolUsd); err != nil {
 			return r, err
 		}
 		all = append(all, c)
 		reasons[c.Reason] = append(reasons[c.Reason], c)
 		sources[c.Source] = append(sources[c.Source], c)
+		profiles[c.Profile] = append(profiles[c.Profile], c)
 	}
 	r.Performance = perform(all, costsSol)
 	group := func(by map[string][]ClosedPosition) map[string]Performance {
@@ -131,7 +135,7 @@ func (s *Store) Results(ctx context.Context, since time.Time, dryRun bool, costs
 		}
 		return out
 	}
-	r.ByReason, r.BySource = group(reasons), group(sources)
+	r.ByReason, r.BySource, r.ByProfile = group(reasons), group(sources), group(profiles)
 	return r, rows.Err()
 }
 
@@ -192,6 +196,9 @@ func (r Results) print(w io.Writer, name string) {
 			}
 			fmt.Fprintf(tw, "%s\t%d%s\t%.0f%%\t%+.2f USD\t%s\t\n", name, g.Positions, note, g.WinRate*100, g.PnlUsd, pct(g.MedianPct))
 		}
+	}
+	if _, only := r.ByProfile["no profile"]; !only || len(r.ByProfile) > 1 {
+		table(r.ByProfile)
 	}
 	table(r.ByReason)
 	table(r.BySource)

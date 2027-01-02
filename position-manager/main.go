@@ -26,6 +26,7 @@ type FillEvent struct {
 	Signature   string  `json:"signature"`
 	Ts          int64   `json:"ts"`
 	DryRun      bool    `json:"dryRun,omitempty"`
+	Profile     string  `json:"profile,omitempty"`
 }
 
 type UltraQuoteResp struct {
@@ -55,18 +56,6 @@ func getEnv(key, def string) string {
 	return v
 }
 
-func getEnvFloat(key string, def float64) float64 {
-	v := strings.TrimSpace(os.Getenv(key))
-	if v == "" {
-		return def
-	}
-	f, err := strconv.ParseFloat(v, 64)
-	if err != nil {
-		return def
-	}
-	return f
-}
-
 func getEnvInt(key string, def int) int {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
@@ -81,20 +70,76 @@ func getEnvInt(key string, def int) int {
 
 func redisKeyPos(mint string) string { return "pos:" + mint }
 
-func loadRules() (ExitRules, error) {
-	ladder, err := parseLadder(getEnv("TAKE_PROFIT_LADDER", ""))
-	if err != nil {
+// loadRules reads the exit rules. Everything wrong is an error: a stop loss
+// that silently becomes another one is the worst kind of bug here.
+func loadRules(profile Profile) (ExitRules, error) {
+	var problem error
+	// The sign is ignored, people write a stop loss of 10% both ways.
+	fraction := func(key string, def, low, high float64) float64 {
+		text := profile.Get(key)
+		if text == "" {
+			return def
+		}
+		v, err := strconv.ParseFloat(text, 64)
+		if v = math.Abs(v); problem == nil && (err != nil || !(v >= low && v <= high)) {
+			problem = fmt.Errorf("%s=%s: must be a fraction from %g to %g, where 0.10 is 10%%", key, text, low, high)
+		}
+		return v
+	}
+	rules := ExitRules{
+		TakeProfit:    fraction("TAKE_PROFIT_PCT", 0.20, 0.001, 1000),
+		StopLoss:      fraction("STOP_LOSS_PCT", 0.10, 0.001, 1),
+		TrailActivate: fraction("TRAIL_ACTIVATE_PCT", 0.10, 0, 1000),
+		TrailDrop:     fraction("TRAIL_DROP_PCT", 0.06, 0.001, 1000),
+		Breakeven:     fraction("BREAKEVEN_AFTER_PCT", 0, 0, 1000),
+		MaxHold:       600 * time.Second,
+	}
+	if problem != nil {
+		return ExitRules{}, problem
+	}
+	if text := profile.Get("MAX_HOLD_SECONDS"); text != "" {
+		n, err := strconv.ParseUint(text, 10, 31)
+		if err != nil {
+			return ExitRules{}, fmt.Errorf("MAX_HOLD_SECONDS=%s: must be a whole number of seconds, 0 for no limit", text)
+		}
+		rules.MaxHold = time.Duration(n) * time.Second
+	}
+	var err error
+	if rules.Ladder, err = parseLadder(profile.Get("TAKE_PROFIT_LADDER")); err != nil {
 		return ExitRules{}, fmt.Errorf("TAKE_PROFIT_LADDER: %w", err)
 	}
-	return ExitRules{
-		TakeProfit:    math.Abs(getEnvFloat("TAKE_PROFIT_PCT", 0.20)),
-		StopLoss:      math.Abs(getEnvFloat("STOP_LOSS_PCT", 0.10)),
-		TrailActivate: math.Abs(getEnvFloat("TRAIL_ACTIVATE_PCT", 0.10)),
-		TrailDrop:     math.Abs(getEnvFloat("TRAIL_DROP_PCT", 0.06)),
-		Breakeven:     math.Abs(getEnvFloat("BREAKEVEN_AFTER_PCT", 0)),
-		Ladder:        ladder,
-		MaxHold:       time.Duration(getEnvInt("MAX_HOLD_SECONDS", 600)) * time.Second,
-	}, nil
+	return rules, nil
+}
+
+// rulesFor returns the rules a position was bought under. Changing the profile
+// must not change the stop loss of what is already open.
+func (m *Manager) rulesFor(p *Position) ExitRules {
+	if p.Profile == m.profile {
+		return m.rules
+	}
+	if r, ok := m.otherRules[p.Profile]; ok {
+		return r
+	}
+	profile, err := loadProfile(m.profilesDir, p.Profile)
+	rules := m.rules
+	if err == nil {
+		rules, err = loadRules(profile)
+	}
+	if err != nil {
+		rules = m.rules
+		log.Printf("⚠️ %s was bought with profile %q, which can't be used anymore (%v): following the current rules", p.Mint, p.Profile, err)
+	} else {
+		log.Printf("📐 exits for what was bought with %s: %s", profileLabel(p.Profile), rules)
+	}
+	m.otherRules[p.Profile] = rules
+	return rules
+}
+
+func profileLabel(name string) string {
+	if name == "" {
+		return "no profile"
+	}
+	return "profile " + name
 }
 
 // Manager follows every open position. The mutex guards the map and the
@@ -103,7 +148,11 @@ type Manager struct {
 	mu        sync.Mutex
 	positions map[string]*Position
 
-	rules     ExitRules
+	profile     string // the one in use, "" = none
+	rules       ExitRules
+	otherRules  map[string]ExitRules // by profile, for positions bought under others
+	profilesDir string
+
 	sellRetry int // seconds
 	signalCh  string
 	rdb       *redis.Client
@@ -122,11 +171,15 @@ func main() {
 	}
 	log.Println("✅ position-manager connected to Redis")
 
-	rules, err := loadRules()
+	profile, err := loadProfile(profilesDir(), os.Getenv("PROFILE"))
 	if err != nil {
 		log.Fatalf("❌ %v", err)
 	}
-	log.Printf("📐 exits: %s", rules)
+	rules, err := loadRules(profile)
+	if err != nil {
+		log.Fatalf("❌ %v", err)
+	}
+	log.Printf("📐 exits (%s): %s", profileLabel(profile.Name), rules)
 
 	jupBase := strings.TrimRight(getEnv("JUP_BASE", "https://api.jup.ag"), "/")
 	jupKey := getEnv("JUP_API_KEY", "")
@@ -135,7 +188,12 @@ func main() {
 
 	m := &Manager{
 		positions: map[string]*Position{},
-		rules:     rules,
+
+		profile:     profile.Name,
+		rules:       rules,
+		otherRules:  map[string]ExitRules{},
+		profilesDir: profilesDir(),
+
 		sellRetry: getEnvInt("SELL_RETRY_SECONDS", 30),
 		signalCh:  getEnv("TRADE_SIGNAL_CHANNEL", "trade_signal"),
 		rdb:       rdb,
@@ -197,7 +255,7 @@ func (m *Manager) onFill(ctx context.Context, msg StreamMsg) {
 		}
 		pos = &Position{
 			Mint: mint, InitialAmount: amount, Amount: amount, EntryUsd: fill.InUsdValue,
-			EntryTs: m.now().Unix(), DryRun: fill.DryRun, LastFillID: msg.ID,
+			EntryTs: m.now().Unix(), DryRun: fill.DryRun, Profile: fill.Profile, LastFillID: msg.ID,
 		}
 		m.positions[mint] = pos
 		m.save(ctx, pos)
@@ -259,7 +317,7 @@ func (m *Manager) check(ctx context.Context, mint string) {
 		m.mu.Unlock()
 		return
 	}
-	if exit := m.rules.Expired(pos, m.now()); exit != nil {
+	if exit := m.rulesFor(pos).Expired(pos, m.now()); exit != nil {
 		m.requestSell(ctx, pos, exit)
 		m.mu.Unlock()
 		return
@@ -292,7 +350,7 @@ func (m *Manager) check(ctx context.Context, mint string) {
 		"peakPnlPct": strconv.FormatFloat(pos.PeakPnlPct, 'f', 10, 64),
 	}).Err()
 
-	if exit := m.rules.Decide(pos, pnl); exit != nil {
+	if exit := m.rulesFor(pos).Decide(pos, pnl); exit != nil {
 		m.requestSell(ctx, pos, exit)
 	}
 }

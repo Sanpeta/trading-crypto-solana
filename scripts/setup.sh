@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 . scripts/env.sh
 
 umask 077 # these files hold keys: only you can read them
-[ -f .env ] || { cp .env.example .env; echo "created .env"; }
+new=""
+[ -f .env ] || { cp .env.example .env; new=yes; echo "created .env"; }
 for s in $SERVICES; do
   [ -f "$s/.env" ] || { cp "$s/.env.example" "$s/.env"; echo "created $s/.env"; }
 done
@@ -21,10 +22,14 @@ if [ ! -t 0 ] || [ ! -t 1 ]; then
   exit 0
 fi
 
-# ask <question>: the answer in $answer, empty to skip. Not shown, it's a key.
+# ask <question>: the answer in $answer, empty to skip. Not shown, it's a key:
+# the echo goes off before the question, or a quick paste would be visible.
+trap 'stty echo 2>/dev/null || true' EXIT
 ask() {
+  stty -echo 2>/dev/null || true
   printf '\n%s\n  (Enter to skip, it is not shown while you type) ' "$1"
-  IFS= read -rs answer || answer=""
+  IFS= read -r answer || answer=""
+  stty echo 2>/dev/null || true
   echo
   answer=$(printf '%s' "$answer" | tr -d '[:space:]')
 }
@@ -62,6 +67,17 @@ if ! is_set "$(get notifier/.env TELEGRAM_BOT_TOKEN)"; then
   if [ -n "$answer" ]; then
     put notifier/.env TELEGRAM_BOT_TOKEN "$answer"
     echo "  ✓ saved. Once it is running, send /start to your bot to get your chat id"
+  fi
+fi
+
+if [ -n "$new" ]; then
+  printf '\nHow should it trade?\n'
+  for f in profiles/*.conf; do printf '  %-14s %s\n' "$(basename "$f" .conf)" "$(sed -n '1s/^# *//p' "$f")"; done
+  printf '  (Enter to use the settings in the .env files, make profile changes it later) '
+  IFS= read -r answer || answer=""
+  answer=$(printf '%s' "$answer" | tr -d '[:space:]')
+  if [ -n "$answer" ]; then
+    if problems=$(check_profile "$answer"); then set_value .env PROFILE "$answer"; echo "  ✓ $answer"; else echo "  ✗ $problems, not saved"; fi
   fi
 fi
 

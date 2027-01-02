@@ -373,6 +373,9 @@ func (b *Bot) status(ctx context.Context) string {
 	default:
 		lines = append(lines, "💵 <b>LIVE</b>: trading real money")
 	}
+	if profile, _ := b.rdb.Get(ctx, "executor:profile").Result(); profile != "" {
+		lines = append(lines, "⚙️ Profile: "+esc(profile))
+	}
 	if n, _ := b.rdb.Exists(ctx, pausedKey).Result(); n > 0 {
 		lines = append(lines, "⏸ Buying is paused (/resume)")
 	}

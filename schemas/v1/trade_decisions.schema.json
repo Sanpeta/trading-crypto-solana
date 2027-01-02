@@ -88,6 +88,10 @@
       },
       "description": "The messages of the flags"
     },
+    "profile": {
+      "type": "string",
+      "description": "In use when the token was analyzed, see profiles/. Missing means none"
+    },
     "metrics": {
       "type": "object",
       "description": "What was measured. null or missing: it was not possible, or does not apply",

@@ -63,6 +63,10 @@
     "unconfirmed": {
       "type": "boolean",
       "description": "Jupiter reported success, but the chain could not be checked in time. Missing means false"
+    },
+    "profile": {
+      "type": "string",
+      "description": "In use when the trade was made, see profiles/. Missing means none"
     }
   }
 }

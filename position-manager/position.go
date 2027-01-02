@@ -19,6 +19,7 @@ type Position struct {
 	PeakPnlPct    float64
 	LastUsd       float64 // value of what is left at the last quote
 	DryRun        bool
+	Profile       string // it was bought under, "" = none
 	// SellPendingSince is when the last SELL signal was sent (0 = none). A new
 	// SELL is only sent after SELL_RETRY_SECONDS without a SELL fill (#23).
 	SellPendingSince int64
@@ -123,6 +124,7 @@ func (p *Position) fields() map[string]any {
 		"peakPnlPct":       usd(p.PeakPnlPct),
 		"lastUsd":          usd(p.LastUsd),
 		"dryRun":           strconv.FormatBool(p.DryRun),
+		"profile":          p.Profile,
 		"sellPendingSince": p.SellPendingSince,
 		"lastFillId":       p.LastFillID,
 	}
@@ -143,6 +145,7 @@ func positionFromHash(mint string, h map[string]string) *Position {
 		LastUsd:          num("lastUsd"),
 		SellPendingSince: whole("sellPendingSince"),
 		LastFillID:       h["lastFillId"],
+		Profile:          h["profile"],
 	}
 	p.DryRun, _ = strconv.ParseBool(h["dryRun"])
 	if p.InitialAmount == "" { // opened by 0.2.0 or older

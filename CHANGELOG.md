@@ -6,6 +6,25 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Profiles** (#58): `make profile NAME=moderate` changes how the whole bot
+  trades. There are `conservative`, `moderate` and `aggressive`, and you can
+  write your own. They are safe to share: a profile can't touch keys, wallets or
+  `DRY_RUN`, nor raise your account limits. Without one, nothing changes.
+- Open positions keep the exit rules they were bought with, even if the profile
+  changes.
+- Decisions, fills and positions carry the `profile`, and `make report` splits
+  the results by it. Telegram's `/status` and the dashboard show it.
+- The dashboard always shows if the bot is trading on paper, live, or not at all.
+
+### Changed
+- **A setting that makes no sense now stops the service** with an explanation,
+  in risk-guard and in the exit rules. `STOP_LOSS_PCT=10` (meant as 10%) used to
+  be a stop that never sold, and `0,10` silently became the default.
+
+### Fixed
+- `make setup` could show a key that was pasted very quickly.
+
 ## [0.3.0] - 2027-01-01
 
 You can now follow the bot and give it orders from Telegram, see if it is making

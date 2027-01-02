@@ -65,7 +65,7 @@ func one[T any](t *testing.T, s *Store, sql string, args ...any) T {
 func streamID(at time.Time, n int) string { return fmt.Sprintf("%d-%d", at.UnixMilli(), n) }
 
 func decision(mint string, pass bool, price string, blockedBy ...string) string {
-	return fmt.Sprintf(`{"mint":%q,"sig":null,"source":"pumpswap_create_pool","pass":%v,"score":5,"blocked_by":["%s"],"reasons":["não"],"metrics":{"price_usd":%s,"top10_pct":0.2}}`,
+	return fmt.Sprintf(`{"mint":%q,"sig":null,"source":"pumpswap_create_pool","pass":%v,"profile":"moderate","score":5,"blocked_by":["%s"],"reasons":["não"],"metrics":{"price_usd":%s,"top10_pct":0.2}}`,
 		mint, pass, strings.Join(blockedBy, `","`), price)
 }
 
@@ -89,6 +89,9 @@ func TestSavingIsIdempotent(t *testing.T) {
 		if got := one[int](t, s, "SELECT count(*) FROM "+table); got != want {
 			t.Errorf("%s: %d rows, want %d", table, got, want)
 		}
+	}
+	if got := one[string](t, s, "SELECT profile FROM decisions"); got != "moderate" {
+		t.Errorf("profile = %v", got)
 	}
 	if got := one[[]string](t, s, "SELECT blocked_by FROM decisions"); strings.Join(got, ",") != "top10,liquidity" {
 		t.Errorf("blocked_by = %v", got)

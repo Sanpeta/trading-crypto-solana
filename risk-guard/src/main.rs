@@ -1,5 +1,6 @@
 mod flags;
 mod jupiter;
+mod profile;
 mod retry;
 mod streams;
 mod token2022;
@@ -8,6 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use dotenvy::dotenv;
 use flags::{Findings, Flag, Severity::*};
 use jupiter::{Jupiter, QuoteError};
+use profile::Profile;
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use solana_client::{
@@ -65,6 +67,8 @@ struct Decision {
     source: Option<String>, // where the scanner saw it, e.g. "pumpswap_create_pool"
     pass: bool,
     auto_buy: bool, // false: nothing was bought, someone has to decide
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
     score: i32,
     blocked_by: Vec<&'static str>, // codes of the filters that rejected it
     flags: Vec<Flag>,              // everything the analysis noticed
@@ -106,8 +110,39 @@ struct FeesSol {
     est_total_in_plus_fees: f64, // if input is SOL
 }
 
+/// What a profile can change.
+#[derive(Debug, Clone)]
+struct Filters {
+    auto_buy: bool, // false: publish the decision and let a person buy
+    amount_lamports: u64,
+    require_lp_locked: bool,
+    min_lp_locked_pct: f64,
+    max_top10_pct: f64,
+    max_price_impact: f64,
+    max_dev_wallet_pct: f64,
+    max_creator_tokens: u64,  // 0 = don't check
+    max_round_trip_loss: f64, // 0 = don't check
+    min_liquidity_sol: f64,   // 0 = don't check
+}
+
+fn load_filters(p: &Profile) -> Result<Filters> {
+    Ok(Filters {
+        auto_buy: p.flag("AUTO_BUY", true)?,
+        amount_lamports: p.whole("AMOUNT_LAMPORTS", 1_000_000)?,
+        require_lp_locked: p.flag("REQUIRE_LP_LOCKED", false)?,
+        min_lp_locked_pct: p.fraction("MIN_LP_LOCKED_PCT", 0.95)?,
+        max_top10_pct: p.fraction("MAX_TOP10_PCT", 0.35)?,
+        max_price_impact: p.fraction("MAX_PRICE_IMPACT", 0.15)?,
+        max_dev_wallet_pct: p.fraction("MAX_DEV_WALLET_PCT", 0.03)?,
+        max_creator_tokens: p.whole("MAX_CREATOR_TOKENS_24H", 1)?,
+        max_round_trip_loss: p.fraction("MAX_ROUND_TRIP_LOSS", 0.15)?,
+        min_liquidity_sol: p.amount("MIN_LIQUIDITY_SOL", 20.0)?,
+    })
+}
+
 #[derive(Debug, Clone)]
 struct Settings {
+    profile: Option<String>,
     rpc_url: String,
 
     ch_raw: String,
@@ -116,57 +151,20 @@ struct Settings {
     ch_decisions: String,
 
     input_mint: String,
-    amount_lamports: u64,
 
     taker_pubkey: String,
     jup_base: String, // https://api.jup.ag
     jup_api_key: String,
 
-    auto_buy: bool, // false: publish the decision and let a person buy
+    f: Filters,
 
-    // guard rails
-    allow_token_2022: token2022::Policy,
-    require_lp_locked: bool,
-    min_lp_locked_pct: f64,
-    max_top10_pct: f64,
-    max_price_impact: f64,
-    max_dev_wallet_pct: f64,
-    max_creator_tokens: u64,  // 0 = don't check
-    max_round_trip_loss: f64, // 0 = don't check
-    min_liquidity_sol: f64, // 0 = don't check
-
+    allow_token_2022: token2022::Policy, // never from a profile
     excluded_holder_owners: HashSet<Pubkey>,
 
     // optional
     dev_wallet: Option<String>,
 
     cooldown_secs: u64,
-}
-
-fn env_bool(key: &str, default: bool) -> bool {
-    match std::env::var(key).ok().map(|v| v.to_lowercase()) {
-        Some(v) if v == "1" || v == "true" || v == "yes" => true,
-        Some(v) if v == "0" || v == "false" || v == "no" => false,
-        _ => default,
-    }
-}
-
-fn env_f64(key: &str, default: f64) -> f64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(default)
-}
-
-fn env_u64(key: &str, default: u64) -> u64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(default)
-}
-
-fn env_string(key: &str, default: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| default.to_string()).trim().to_string()
 }
 
 /// Strips the query string (where providers like Helius put the API key)
@@ -219,6 +217,8 @@ fn parse_excluded_owners(extra: &str) -> Result<HashSet<Pubkey>> {
 }
 
 fn load_settings() -> Result<Settings> {
+    let p = Profile::from_env()?;
+    let env_string = |key: &str, default: &str| p.text(key, default);
     let rpc_url = env_string("SOLANA_RPC_URL", "");
     if rpc_url.is_empty() {
         return Err(anyhow!("SOLANA_RPC_URL is not set"));
@@ -230,7 +230,6 @@ fn load_settings() -> Result<Settings> {
     let ch_decisions = env_string("TRADE_DECISIONS_CHANNEL", "trade_decisions");
 
     let input_mint = env_string("INPUT_MINT", WSOL_MINT);
-    let amount_lamports = env_u64("AMOUNT_LAMPORTS", 1_000_000);
 
     // Optional: without a taker Ultra returns a plain quote (enough for the checks).
     let taker_pubkey = env_string("RISK_TAKER_PUBKEY", "");
@@ -241,28 +240,19 @@ fn load_settings() -> Result<Settings> {
     let jup_api_key = env_string("JUP_API_KEY", "");
 
     Ok(Settings {
+        profile: p.name.clone(),
         rpc_url,
         ch_raw,
         ch_pass,
         ch_reject,
         ch_decisions,
         input_mint,
-        amount_lamports,
         taker_pubkey,
         jup_base,
         jup_api_key,
 
-        auto_buy: env_bool("AUTO_BUY", true),
+        f: load_filters(&p)?,
         allow_token_2022: token2022::Policy::parse(&env_string("ALLOW_TOKEN_2022", "false")),
-        require_lp_locked: env_bool("REQUIRE_LP_LOCKED", false),
-        min_lp_locked_pct: env_f64("MIN_LP_LOCKED_PCT", 0.95),
-        max_top10_pct: env_f64("MAX_TOP10_PCT", 0.35),
-        max_price_impact: env_f64("MAX_PRICE_IMPACT", 0.15),
-        max_dev_wallet_pct: env_f64("MAX_DEV_WALLET_PCT", 0.03),
-        max_creator_tokens: env_u64("MAX_CREATOR_TOKENS_24H", 1),
-        max_round_trip_loss: env_f64("MAX_ROUND_TRIP_LOSS", 0.15),
-        min_liquidity_sol: env_f64("MIN_LIQUIDITY_SOL", 20.0),
-
         excluded_holder_owners: parse_excluded_owners(&env_string("EXCLUDED_HOLDER_OWNERS", ""))?,
 
         dev_wallet: {
@@ -270,7 +260,7 @@ fn load_settings() -> Result<Settings> {
             if v.is_empty() { None } else { Some(v) }
         },
 
-        cooldown_secs: env_u64("MINT_COOLDOWN_SECS", 600),
+        cooldown_secs: p.whole("MINT_COOLDOWN_SECS", 600)?,
     })
 }
 
@@ -284,7 +274,10 @@ async fn main() -> Result<()> {
     info!("Redis: {}", streams::redis_address());
     info!("RPC: {}", redact_url(&s.rpc_url));
     info!("Raw channel: {} -> Pass: {}", s.ch_raw, s.ch_pass);
-    if !s.auto_buy {
+    if let Some(name) = &s.profile {
+        info!("Profile: {name} {:?}", s.f);
+    }
+    if !s.f.auto_buy {
         info!("AUTO_BUY=false: approved tokens are announced, not bought");
     }
 
@@ -408,7 +401,8 @@ async fn handle_one(
         sig: signal.sig,
         source: signal.source,
         pass: blocked_by.is_empty(),
-        auto_buy: s.auto_buy,
+        auto_buy: s.f.auto_buy,
+        profile: s.profile.clone(),
         score: found.score,
         blocked_by,
         reasons: found.reasons(),
@@ -421,7 +415,7 @@ async fn handle_one(
     streams::publish(con, bus, &s.ch_decisions, &json).await?;
     if decision.pass {
         info!("✅ PASS {} | score={} | {:?}", decision.mint, decision.score, decision.reasons);
-        if !s.auto_buy {
+        if !s.f.auto_buy {
             return Ok(());
         }
         let buy = serde_json::json!({ "action": "BUY", "mint": decision.mint, "source": "risk-guard" });
@@ -453,7 +447,7 @@ async fn analyze(
         async { rpc!("mint account", rpc.get_account(mint)) },
         async { rpc!("supply", rpc.get_token_supply(mint)) },
         async { rpc!("largest holders", rpc.get_token_largest_accounts(mint)) },
-        jup.quote(&s.input_mint, &mint_str, s.amount_lamports, &s.taker_pubkey),
+        jup.quote(&s.input_mint, &mint_str, s.f.amount_lamports, &s.taker_pubkey),
     );
 
     // --- 1) Mint account: token program, extensions, authorities
@@ -523,15 +517,15 @@ async fn analyze(
         let (top10_pct, pool_pct) = holder_concentration(&holders, &excluded, supply_raw);
         metrics.top10_pct = Some(top10_pct);
         metrics.pool_pct = Some(pool_pct);
-        if top10_pct > s.max_top10_pct {
-            found.flag(Critical, "top10", 50, format!("Top 10 holders have {:.2}% > {:.2}%", top10_pct * 100.0, s.max_top10_pct * 100.0));
+        if top10_pct > s.f.max_top10_pct {
+            found.flag(Critical, "top10", 50, format!("Top 10 holders have {:.2}% > {:.2}%", top10_pct * 100.0, s.f.max_top10_pct * 100.0));
         } else {
             found.good(10);
         }
     }
 
     let sell = async {
-        let tokens = buy.as_ref().ok()?.out_amount().filter(|n| *n > 0 && s.max_round_trip_loss > 0.0)?;
+        let tokens = buy.as_ref().ok()?.out_amount().filter(|n| *n > 0 && s.f.max_round_trip_loss > 0.0)?;
         Some(jup.quote(&mint_str, &s.input_mint, tokens, "").await.map(|q| q.out_amount().unwrap_or(0)))
     };
     let (creator, sell, pool) =
@@ -547,7 +541,7 @@ async fn analyze(
             metrics.dev_wallet_pct = Some(held as f64 / supply_raw as f64);
         }
     }
-    judge_creator(metrics, s.max_dev_wallet_pct, s.max_creator_tokens, found);
+    judge_creator(metrics, s.f.max_dev_wallet_pct, s.f.max_creator_tokens, found);
 
     // --- 4) Can it be bought, and sold back?
     if let Ok(q) = &buy {
@@ -558,8 +552,8 @@ async fn analyze(
         metrics.ultra_slippage_bps = q.slippage_bps;
         metrics.price_usd = q.price_usd(metrics.decimals);
         match metrics.ultra_price_impact {
-            Some(impact) if impact > s.max_price_impact => {
-                found.flag(Critical, "price_impact", 35, format!("Price impact is {:.2}% > {:.2}%", impact * 100.0, s.max_price_impact * 100.0));
+            Some(impact) if impact > s.f.max_price_impact => {
+                found.flag(Critical, "price_impact", 35, format!("Price impact is {:.2}% > {:.2}%", impact * 100.0, s.f.max_price_impact * 100.0));
             }
             Some(_) => found.good(8),
             None => found.flag(Warn, "no_price_impact", 3, "The quote has no price impact"),
@@ -568,7 +562,7 @@ async fn analyze(
             (q.signature_fee_lamports, q.prioritization_fee_lamports, q.rent_fee_lamports)
         {
             let sol = |lamports: u64| lamports as f64 / 1e9;
-            let spent = if s.input_mint == WSOL_MINT { s.amount_lamports } else { 0 };
+            let spent = if s.input_mint == WSOL_MINT { s.f.amount_lamports } else { 0 };
             metrics.ultra_fees_sol = Some(FeesSol {
                 signature: sol(signature),
                 priority: sol(priority),
@@ -591,24 +585,24 @@ async fn analyze(
         if let Some(lp_mint) = metrics.lp_mint_guess.as_deref() {
             if let Ok(locked) = lp_locked_pct_incinerator(rpc, lp_mint).await {
                 metrics.lp_locked_pct = Some(locked);
-                let message = || format!("LP burned or locked: {:.2}% < {:.2}%", locked * 100.0, s.min_lp_locked_pct * 100.0);
-                if locked >= s.min_lp_locked_pct {
+                let message = || format!("LP burned or locked: {:.2}% < {:.2}%", locked * 100.0, s.f.min_lp_locked_pct * 100.0);
+                if locked >= s.f.min_lp_locked_pct {
                     found.good(10);
-                } else if s.require_lp_locked {
+                } else if s.f.require_lp_locked {
                     found.flag(Critical, "lp_not_locked", 40, message());
                 } else {
                     found.flag(Warn, "lp_not_locked", 5, message() + " (REQUIRE_LP_LOCKED=false)");
                 }
             }
         }
-    } else if sig.is_none() && s.require_lp_locked {
+    } else if sig.is_none() && s.f.require_lp_locked {
         found.flag(Warn, "lp_unknown", 20, "REQUIRE_LP_LOCKED=true, but the signal has no launch transaction to check");
     }
 
     // --- 6) Liquidity: how much SOL can be taken out of the pool now
     metrics.liquidity_sol = pool.sol;
-    if s.min_liquidity_sol > 0.0 {
-        match low_liquidity(metrics.liquidity_sol, s.min_liquidity_sol) {
+    if s.f.min_liquidity_sol > 0.0 {
+        match low_liquidity(metrics.liquidity_sol, s.f.min_liquidity_sol) {
             Some(why) => found.flag(Critical, "liquidity", 40, why),
             None => found.good(5),
         }
@@ -706,10 +700,10 @@ fn judge_quotes(
         }
         Some(Err(e)) => found.flag(Critical, "no_quote", 10, format!("No quote to sell it back: {}", scrub_secrets(&e.to_string()))),
         Some(Ok(returned)) => {
-            let loss = jupiter::round_trip_loss(s.amount_lamports, returned);
+            let loss = jupiter::round_trip_loss(s.f.amount_lamports, returned);
             metrics.round_trip_loss = Some(loss);
-            if loss > s.max_round_trip_loss {
-                let limit = s.max_round_trip_loss * 100.0;
+            if loss > s.f.max_round_trip_loss {
+                let limit = s.f.max_round_trip_loss * 100.0;
                 found.flag(Critical, "cannot_sell", 50, format!("Buying and selling back loses {:.2}% > {limit:.2}%", loss * 100.0));
             } else {
                 found.good(5);
@@ -1075,26 +1069,29 @@ mod tests {
     fn settings() -> Settings {
         // only what the verdicts below use
         Settings {
+            profile: None,
             rpc_url: String::new(),
             ch_raw: String::new(),
             ch_pass: String::new(),
             ch_reject: String::new(),
             ch_decisions: String::new(),
             input_mint: WSOL_MINT.to_string(),
-            amount_lamports: 10_000_000,
             taker_pubkey: String::new(),
             jup_base: String::new(),
             jup_api_key: String::new(),
-            auto_buy: true,
+            f: Filters {
+                auto_buy: true,
+                amount_lamports: 10_000_000,
+                require_lp_locked: false,
+                min_lp_locked_pct: 0.95,
+                max_top10_pct: 0.35,
+                max_price_impact: 0.15,
+                max_dev_wallet_pct: 0.03,
+                max_creator_tokens: 1,
+                max_round_trip_loss: 0.15,
+                min_liquidity_sol: 20.0,
+            },
             allow_token_2022: token2022::Policy::SafeOnly,
-            require_lp_locked: false,
-            min_lp_locked_pct: 0.95,
-            max_top10_pct: 0.35,
-            max_price_impact: 0.15,
-            max_dev_wallet_pct: 0.03,
-            max_creator_tokens: 1,
-            max_round_trip_loss: 0.15,
-            min_liquidity_sol: 20.0,
             excluded_holder_owners: HashSet::new(),
             dev_wallet: None,
             cooldown_secs: 0,
@@ -1113,6 +1110,7 @@ mod tests {
             source: None,
             pass: false,
             auto_buy: true,
+            profile: Some("moderate".into()),
             score: found.score,
             blocked_by: found.blocked_by(),
             reasons: found.reasons(),

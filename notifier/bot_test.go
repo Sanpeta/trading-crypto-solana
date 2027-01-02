@@ -267,7 +267,8 @@ func TestCommands(t *testing.T) {
 	if got := b.say(owner, "/pause@my_bot now"); !has(got, "paused") || b.rdb.Exists(ctx, pausedKey).Val() != 1 {
 		t.Errorf("pause: %v", got)
 	}
-	if got := b.say(owner, "/status"); !has(got, "LIVE", "Buying is paused", "Open positions: 1", "analyzed 3m ago") {
+	b.rdb.Set(ctx, "executor:profile", "moderate", 0)
+	if got := b.say(owner, "/status"); !has(got, "LIVE", "Profile: moderate", "Buying is paused", "Open positions: 1", "analyzed 3m ago") {
 		t.Errorf("status: %v", got)
 	}
 	if got := b.say(owner, "/resume"); !has(got, "Buying again") || b.rdb.Exists(ctx, pausedKey).Val() != 0 {
