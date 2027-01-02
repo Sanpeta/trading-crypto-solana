@@ -26,7 +26,7 @@ func newBench(t *testing.T, rules ExitRules) *bench {
 	rdb := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
 	b := &bench{t: t, clock: time.Unix(1_800_000_000, 0)}
 	b.Manager = &Manager{
-		positions: map[string]*Position{}, rules: rules, sellRetry: 30, signalCh: "trade_signal",
+		positions: map[string]*Position{}, rules: rules, otherRules: map[string]ExitRules{}, profilesDir: t.TempDir(), sellRetry: 30, signalCh: "trade_signal",
 		rdb: rdb, streams: NewStreams(rdb),
 		now:   func() time.Time { return b.clock },
 		quote: func(Position) (float64, error) { return b.usd, b.err },

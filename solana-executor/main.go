@@ -44,7 +44,8 @@ type FillEvent struct {
 	Signature   string  `json:"signature"`
 	Ts          int64   `json:"ts"`
 	DryRun      bool    `json:"dryRun,omitempty"`
-	Reason      string  `json:"reason,omitempty"` // from the signal
+	Reason      string  `json:"reason,omitempty"`  // from the signal
+	Profile     string  `json:"profile,omitempty"` // in use when it happened
 	// Unconfirmed: Ultra reported success but the chain could not be checked
 	// before CONFIRM_TIMEOUT_SECONDS.
 	Unconfirmed bool `json:"unconfirmed,omitempty"`
@@ -72,6 +73,7 @@ type Bus struct {
 	streams  publisher
 	fillsCh  string
 	errorsCh string
+	profile  string
 }
 
 func (b *Bus) publish(ch string, v any) error {
@@ -83,6 +85,7 @@ func (b *Bus) publish(ch string, v any) error {
 }
 
 func (b *Bus) Fill(f FillEvent) {
+	f.Profile = b.profile
 	if err := b.publish(b.fillsCh, f); err != nil {
 		log.Printf("⚠️ fill not published: %v", err)
 		return
@@ -137,8 +140,15 @@ func main() {
 		errorsCh = "trade_errors"
 	}
 
-	cfg := mustLoadConfig()
-	limits, err := loadLimits(cfg.InputMint)
+	profile, err := loadProfile(profilesDir(), os.Getenv("PROFILE"))
+	if err != nil {
+		log.Fatalf("❌ %v", err)
+	}
+	if profile.Name != "" {
+		log.Printf("⚙️ Profile: %s", profile.Name)
+	}
+	cfg := mustLoadConfig(profile)
+	limits, err := loadLimits(cfg.InputMint, profile)
 	if err != nil {
 		log.Fatalf("❌ %v", err)
 	}
@@ -173,9 +183,9 @@ func main() {
 	// Ultra client
 	ultra := NewUltraClient(cfg)
 	streams := NewStreams(rdb)
-	bus := &Bus{streams: streams, fillsCh: fillsCh, errorsCh: errorsCh}
+	bus := &Bus{streams: streams, fillsCh: fillsCh, errorsCh: errorsCh, profile: profile.Name}
 
-	go heartbeat(rdb, wallet == nil)
+	go heartbeat(rdb, wallet == nil, profile.Name)
 
 	guard := NewGuard(limits, wallet == nil, newRedisGuardStore(rdb, wallet == nil))
 	log.Printf("🛡️ Limits: %s", limits.Describe())
@@ -208,17 +218,26 @@ func main() {
 	log.Fatalf("❌ signals consumer stopped: %v", err)
 }
 
-// modeKey says that the executor is running, and if it trades real money.
-const modeKey = "executor:mode"
+const (
+	// modeKey says that the executor is running, and if it trades real money.
+	modeKey = "executor:mode"
+	// profileKey says with which profile, empty for none.
+	profileKey = "executor:profile"
+)
 
-// heartbeat keeps modeKey alive while the process is.
-func heartbeat(rdb *redis.Client, dryRun bool) {
+// heartbeat keeps those keys alive while the process is.
+func heartbeat(rdb *redis.Client, dryRun bool, profile string) {
 	mode := "live"
 	if dryRun {
 		mode = "dry"
 	}
 	for {
-		if err := rdb.Set(ctx, modeKey, mode, 45*time.Second).Err(); err != nil {
+		_, err := rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+			p.Set(ctx, modeKey, mode, 45*time.Second)
+			p.Set(ctx, profileKey, profile, 45*time.Second)
+			return nil
+		})
+		if err != nil {
 			log.Printf("⚠️ heartbeat: %v", err)
 		}
 		time.Sleep(15 * time.Second)
@@ -290,7 +309,7 @@ type Config struct {
 	ConfirmPoll    time.Duration
 }
 
-func mustLoadConfig() Config {
+func mustLoadConfig(profile Profile) Config {
 	get := func(k string) string { return strings.TrimSpace(os.Getenv(k)) }
 
 	inputMint := get("INPUT_MINT")
@@ -298,7 +317,7 @@ func mustLoadConfig() Config {
 		panic("INPUT_MINT is empty")
 	}
 
-	amtStr := get("AMOUNT_LAMPORTS")
+	amtStr := profile.Get("AMOUNT_LAMPORTS")
 	amt, err := strconv.ParseUint(amtStr, 10, 64)
 	if err != nil || amt == 0 {
 		panic("invalid AMOUNT_LAMPORTS (a whole number above 0)")

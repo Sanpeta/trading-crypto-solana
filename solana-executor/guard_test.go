@@ -281,7 +281,9 @@ func TestPartialSales(t *testing.T) {
 // without that a partial sale would look like a big loss.
 func TestTradesFromOlderVersions(t *testing.T) {
 	ctx := context.Background()
-	trades := func() map[string]Trade { return map[string]Trade{"x": {Mint: "A", BoughtAt: ago(time.Hour), Cost: 100}} }
+	trades := func() map[string]Trade {
+		return map[string]Trade{"x": {Mint: "A", BoughtAt: ago(time.Hour), Cost: 100}}
+	}
 
 	store := &memGuardStore{trades: trades(), positions: []OpenPosition{{Mint: "A", DryRun: true, Amount: 7}, {Mint: "A", Amount: 1000}}}
 	g := testGuard(Limits{}, store)
@@ -403,7 +405,7 @@ func TestLoadLimits(t *testing.T) {
 		for i, k := range keys {
 			t.Setenv(k, values[i])
 		}
-		return loadLimits(input)
+		return loadLimits(input, Profile{})
 	}
 	if l, err := load(wsolMint, "", "", ""); err != nil || l != (Limits{5, lamportsPerSol, lamportsPerSol / 10}) {
 		t.Errorf("limits must be on by default: %+v %v", l, err)
@@ -421,6 +423,68 @@ func TestLoadLimits(t *testing.T) {
 	}
 	if _, err := load("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "5", "1", "0"); err == nil {
 		t.Error("SOL limits must not be accepted when paying in another token")
+	}
+}
+
+// A profile may come from a stranger: it can only make the limits stricter.
+func TestAProfileCantRaiseTheLimits(t *testing.T) {
+	for _, k := range []string{"MAX_OPEN_POSITIONS", "MAX_DAILY_SPEND_SOL", "MAX_DAILY_LOSS_SOL"} {
+		t.Setenv(k, "")
+	}
+	load := func(values map[string]string) Limits {
+		t.Helper()
+		l, err := loadLimits(wsolMint, Profile{Name: "x", values: values})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	defaults := Limits{5, lamportsPerSol, lamportsPerSol / 10}
+	if got := load(map[string]string{"MAX_OPEN_POSITIONS": "500", "MAX_DAILY_SPEND_SOL": "1000", "MAX_DAILY_LOSS_SOL": "1000"}); got != defaults {
+		t.Errorf("raised: %+v", got)
+	}
+	if got := load(map[string]string{"MAX_OPEN_POSITIONS": "0", "MAX_DAILY_SPEND_SOL": "0", "MAX_DAILY_LOSS_SOL": "0"}); got != defaults {
+		t.Errorf("turned off: %+v", got)
+	}
+	if got := load(map[string]string{"MAX_OPEN_POSITIONS": "2", "MAX_DAILY_LOSS_SOL": "0.02"}); got != (Limits{2, lamportsPerSol, lamportsPerSol / 50}) {
+		t.Errorf("lowered: %+v", got)
+	}
+	t.Setenv("MAX_OPEN_POSITIONS", "0") // you chose no limit, and the profile sets one
+	if got := load(map[string]string{"MAX_OPEN_POSITIONS": "3"}); got.MaxOpenPositions != 3 {
+		t.Errorf("got %+v", got)
+	}
+	if _, err := loadLimits(wsolMint, Profile{Name: "x", values: map[string]string{"MAX_DAILY_SPEND_SOL": "0,5"}}); err == nil || !strings.Contains(err.Error(), "profile x") {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestTheProfilesWeShip(t *testing.T) {
+	t.Setenv("INPUT_MINT", wsolMint)
+	t.Setenv("AMOUNT_LAMPORTS", "1")
+	for _, name := range profileNames("../profiles") {
+		p, err := loadProfile("../profiles", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := mustLoadConfig(p)
+		l, err := loadLimits(cfg.InputMint, p)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		// it must be able to fill its slots, and survive a few losses in a row
+		stop, _ := strconv.ParseFloat(p.Get("STOP_LOSS_PCT"), 64)
+		if cfg.AmountLamports <= 1 || cfg.AmountLamports*uint64(l.MaxOpenPositions) > l.MaxDailySpend {
+			t.Errorf("%s: %d lamports a trade don't fit in %+v", name, cfg.AmountLamports, l)
+		}
+		if losses := float64(l.MaxDailyLoss) / (float64(cfg.AmountLamports) * stop); losses < 5 {
+			t.Errorf("%s: stops for the day after %.1f losses", name, losses)
+		}
+	}
+	// and every fill says which one was in use
+	mem := &memBus{out: map[string][]string{}, t: t}
+	(&Bus{streams: mem, fillsCh: "fills", profile: "moderate"}).Fill(FillEvent{Action: "BUY", Mint: testMint})
+	if !strings.Contains(mem.out["fills"][0], `"profile":"moderate"`) {
+		t.Errorf("got %v", mem.out["fills"])
 	}
 }
 

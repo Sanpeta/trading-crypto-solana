@@ -49,7 +49,11 @@ services:
     container_name: risk-guard
     env_file:
       - risk-guard/.env
+    volumes:
+      - ./profiles:/profiles:ro
     environment:
+      PROFILE: ${PROFILE:-}
+      PROFILES_DIR: /profiles
       REDIS_ADDR: redis://redis:6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
 
@@ -70,7 +74,11 @@ services:
     container_name: solana-executor
     env_file:
       - solana-executor/.env
+    volumes:
+      - ./profiles:/profiles:ro
     environment:
+      PROFILE: ${PROFILE:-}
+      PROFILES_DIR: /profiles
       REDIS_ADDR: redis:6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
 
@@ -90,7 +98,11 @@ services:
     container_name: position-manager
     env_file:
       - position-manager/.env
+    volumes:
+      - ./profiles:/profiles:ro
     environment:
+      PROFILE: ${PROFILE:-}
+      PROFILES_DIR: /profiles
       REDIS_ADDR: redis://redis:6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       TRADE_FILLS_CHANNEL: trade_fills

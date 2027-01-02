@@ -117,6 +117,7 @@ func (s *Store) SaveDecision(ctx context.Context, id, payload string) error {
 		Mint, Sig, Source string
 		Pass              bool
 		Score             int
+		Profile           string
 		BlockedBy         []string        `json:"blocked_by"`
 		Reasons           json.RawMessage `json:"reasons"`
 		Metrics           json.RawMessage `json:"metrics"`
@@ -143,9 +144,9 @@ func (s *Store) SaveDecision(ctx context.Context, id, payload string) error {
 
 	at := streamTime(id)
 	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `INSERT INTO decisions (stream_id, ts, mint, source, sig, pass, score, blocked_by, reasons, metrics, price_usd)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING`,
-			id, at, d.Mint, orNull(d.Source), orNull(d.Sig), d.Pass, d.Score, d.BlockedBy, d.Reasons, d.Metrics, metrics.PriceUsd)
+		tag, err := tx.Exec(ctx, `INSERT INTO decisions (stream_id, ts, mint, source, sig, pass, score, blocked_by, reasons, metrics, price_usd, profile)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING`,
+			id, at, d.Mint, orNull(d.Source), orNull(d.Sig), d.Pass, d.Score, d.BlockedBy, d.Reasons, d.Metrics, metrics.PriceUsd, orNull(d.Profile))
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}
@@ -165,7 +166,7 @@ func (s *Store) SaveFill(ctx context.Context, id, payload string) error {
 		InAmount, OutAmount     string
 		InUsdValue, OutUsdValue float64
 		DryRun, Unconfirmed     bool
-		Reason                  string
+		Reason, Profile         string
 	}
 	if err := decode(payload, &f); err != nil {
 		return err
@@ -173,10 +174,10 @@ func (s *Store) SaveFill(ctx context.Context, id, payload string) error {
 	if f.Mint == "" || (f.Action != "BUY" && f.Action != "SELL") {
 		return fmt.Errorf("%w: action %q, mint %q", errBadMessage, f.Action, f.Mint)
 	}
-	_, err := s.db.Exec(ctx, `INSERT INTO trades (stream_id, ts, action, mint, in_amount, out_amount, in_usd, out_usd, signature, dry_run, unconfirmed, reason)
-		VALUES ($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING`,
+	_, err := s.db.Exec(ctx, `INSERT INTO trades (stream_id, ts, action, mint, in_amount, out_amount, in_usd, out_usd, signature, dry_run, unconfirmed, reason, profile)
+		VALUES ($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING`,
 		id, streamTime(id), f.Action, f.Mint, amountOrNull(f.InAmount), amountOrNull(f.OutAmount), f.InUsdValue, f.OutUsdValue,
-		orNull(f.Signature), f.DryRun, f.Unconfirmed, orNull(f.Reason))
+		orNull(f.Signature), f.DryRun, f.Unconfirmed, orNull(f.Reason), orNull(f.Profile))
 	return err
 }
 

@@ -115,6 +115,18 @@ else
 fi
 
 echo "— Settings"
+profile=$(get .env PROFILE)
+if [ -n "$profile" ]; then
+  if wrong=$(check_profile "$profile"); then ok "profile $profile"; else bad "$wrong"; fi
+fi
+# setting <service> <key>: what the service will use, the profile first
+setting() {
+  if [ -n "$profile" ] && grep -qE "^[[:space:]]*$2[[:space:]]*=" "profiles/$profile.conf" 2>/dev/null; then
+    get "profiles/$profile.conf" "$2"
+  else
+    get "$1/.env" "$2"
+  fi
+}
 sources=$(get solana-scanner/.env SCANNER_SOURCES)
 case "$sources" in
   *pumpswap*)
@@ -125,12 +137,12 @@ case "$sources" in
     ;;
   *) warn "only watching Raydium V4, about one token a day: set SCANNER_SOURCES=pumpswap,raydium_v4 in solana-scanner/.env" ;;
 esac
-analyzed=$(get risk-guard/.env AMOUNT_LAMPORTS)
-traded=$(get solana-executor/.env AMOUNT_LAMPORTS)
+analyzed=$(setting risk-guard AMOUNT_LAMPORTS)
+traded=$(setting solana-executor AMOUNT_LAMPORTS)
 if [ "$analyzed" != "$traded" ]; then
   warn "risk-guard checks trades of ${analyzed:-the default} lamports, but the executor buys ${traded:-none}: use the same AMOUNT_LAMPORTS"
 fi
-case "$(get risk-guard/.env AUTO_BUY | tr '[:upper:]' '[:lower:]')" in
+case "$(setting risk-guard AUTO_BUY | tr '[:upper:]' '[:lower:]')" in
   false | 0 | no) if is_set "$token"; then ok "approved tokens wait for your tap on Telegram"; else warn "AUTO_BUY=false without Telegram: nothing will be bought"; fi ;;
 esac
 if [ "$dry" = true ]; then
