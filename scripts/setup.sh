@@ -22,10 +22,14 @@ if [ ! -t 0 ] || [ ! -t 1 ]; then
   exit 0
 fi
 
-# ask <question>: the answer in $answer, empty to skip. Not shown, it's a key.
+# ask <question>: the answer in $answer, empty to skip. Not shown, it's a key:
+# the echo goes off before the question, or a quick paste would be visible.
+trap 'stty echo 2>/dev/null || true' EXIT
 ask() {
+  stty -echo 2>/dev/null || true
   printf '\n%s\n  (Enter to skip, it is not shown while you type) ' "$1"
-  IFS= read -rs answer || answer=""
+  IFS= read -r answer || answer=""
+  stty echo 2>/dev/null || true
   echo
   answer=$(printf '%s' "$answer" | tr -d '[:space:]')
 }
